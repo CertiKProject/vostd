@@ -59,7 +59,7 @@ impl Guards {
         &&& forall|a: usize| #[trigger]
             cells.contains_key(a) ==> {
                 &&& cells[a].lock_const() == self.held[a]
-                &&& cells[a].inv_cell()
+                &&& cells[a].inv_bundle()
             }
     }
 
@@ -74,7 +74,7 @@ impl Guards {
             self.cells_wf(cells),
             cells.contains_key(a),
             c.lock_const() == cells[a].lock_const(),
-            c.inv_cell(),
+            c.inv_bundle(),
         ensures
             self.cells_wf(cells.insert(a, c)),
             cells.remove(a).insert(a, c) == cells.insert(a, c),
@@ -94,7 +94,7 @@ impl Guards {
         requires
             self.cells_wf(cells),
             g1.held == self.held.insert(a, c.lock_const()),
-            c.inv_cell(),
+            c.inv_bundle(),
         ensures
             g1.cells_wf(cells.insert(a, c)),
     {

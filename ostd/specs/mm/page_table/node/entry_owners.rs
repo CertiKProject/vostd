@@ -525,6 +525,7 @@ impl<C: PageTableConfig> EntryOwner<C> {
             r0.inv(),
             r1.inv(),
             r0.slots == r1.slots,
+            r0.parentage == r1.parentage,
             forall|i: int|
                 #![trigger r1.slot_owners[i]]
                 r0.slot_owners.contains_key(i) ==> {

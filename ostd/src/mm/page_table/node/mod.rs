@@ -404,7 +404,7 @@ impl<'a, C: PageTableConfig> PageTableNodeRef<'a, C> {
             res.inner == self,
             owner.relate_guard(res),
             cell@.lock_const() == owner.meta_value().lock.constant(),
-            cell@.inv_cell(),
+            cell@.inv_bundle(),
             cell@.key() == owner.paddr(),
             owner.holds(cell@),
             owner.count_consistent(cell@),
@@ -714,9 +714,9 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
     ///   held in `guards`.
     /// ## Key Verification Step
     /// The lock cannot already hold a cell, since it would have the same lock
-    /// identity as `cell` ([`NodeCell::lemma_distinct`]).
+    /// identity as `cell` ([`PtBundle::lemma_distinct`]).
     ///
-    /// [`NodeCell::lemma_distinct`]: vstd_extra::resource::flat_tree::NodeCell::lemma_distinct
+    /// [`PtBundle::lemma_distinct`]: crate::specs::mm::page_table::arena_tree::PtBundle::lemma_distinct
     #[verus_spec(
         with Tracked(owner): Tracked<&NodeOwner<C>>,
              Tracked(cell): Tracked<PtLockCell>,
@@ -747,7 +747,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             let tracked mut cell = cell;
         }
         proof {
-            owner.lemma_holds_inv_cell(cell);
+            owner.lemma_holds_inv_bundle(cell);
             guards.held = guards.held.remove(owner.slot_vaddr());
         }
         atomic_with_ghost! {
@@ -816,6 +816,7 @@ impl<C: PageTableConfig> PageTablePageMeta<C> {
     #[verus_spec(res =>
         with
             Ghost(paddr): Ghost<Paddr>,
+            Ghost(parentage_auth): Ghost<vstd::resource::Loc>,
             Tracked(ptes): Tracked<array_ptr::PointsTo<usize, NR_ENTRIES>>,
             -> views: Tracked<(GhostVar<PteRaws>, GhostVar<SlotSnapshots>)>,
         requires
@@ -856,6 +857,7 @@ impl<C: PageTableConfig> PageTablePageMeta<C> {
             pte_auth,
             slot_auth,
             node_tokens: Map::tracked_empty(),
+            parentage_auth,
             frame_perms: Map::tracked_empty(),
             ptes,
         };

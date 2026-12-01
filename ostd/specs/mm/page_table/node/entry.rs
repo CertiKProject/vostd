@@ -28,6 +28,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             r0.inv(),
             r1.inv(),
             r0.slots == r1.slots,
+            r0.parentage == r1.parentage,
             forall|i: int|
                 #![trigger r1.slot_owners[i]]
                 i != frame_to_index(new_child.meta_slot_paddr()->0) ==> {

@@ -596,6 +596,7 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
         ensures
             final(regions).slot_owners == old(regions).slot_owners,
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             // Allocating a child doesn't touch the segment obligation ledger.
             res.value() == EntryOwner::<C>::new_frame(
                 paddr,
@@ -903,7 +904,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         let node = self.continuations[self.level - 1].entry_own.node();
         &&& self.cells.contains_key(node.slot_vaddr())
         &&& self.cells[node.slot_vaddr()].lock_const() == node.meta_value().lock.constant()
-        &&& self.cells[node.slot_vaddr()].inv_cell()
+        &&& self.cells[node.slot_vaddr()].inv_bundle()
     }
 
     /// While the cursor is in its barrier range, the entry it points to overlaps
@@ -1252,6 +1253,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                     == old_regions.slot_owners[i],
             // slots map unchanged
             new_regions.slots == old_regions.slots,
+            new_regions.parentage == old_regions.parentage,
             new_regions.inv(),
             // obligation ledger unchanged (clone bumps a ref count only)
             // rc overflow guard: old rc is a normal shared count; the bumped rc fits
@@ -1703,6 +1705,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.metaregion_sound(regions0),
             regions0.inv(),
             regions1.slots == regions0.slots,
+            regions1.parentage == regions0.parentage,
             regions1.slot_owners.dom() == regions0.slot_owners.dom(),
             regions1.ref_count(idx) == regions0.ref_count(idx) + 1,
             regions1.slot_owners[idx].ref_count_perm.id()

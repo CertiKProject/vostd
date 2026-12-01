@@ -508,6 +508,7 @@ impl<M: AnyFrameMeta + Repr<MetaSlotStorage> + OwnerOf + ?Sized> UniqueFrame<M> 
         ensures
             final(regions).inv(),
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|i: int| #![trigger final(regions).slot_owners[i]]
                 i != owner.slot_index ==> final(regions).slot_owners[i]
                     == old(regions).slot_owners[i],
@@ -549,6 +550,7 @@ impl<M: AnyFrameMeta + Repr<MetaSlotStorage> + OwnerOf> Frame<M> {
             final(regions).inv(),
             res.wf_with_region(*final(regions)),
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             final(regions).slot_owners.dom() == old(regions).slot_owners.dom(),
     )]
     pub fn from_unique(unique: UniqueFrame<M>) -> Self {
@@ -597,6 +599,7 @@ impl<M: AnyFrameMeta + Repr<MetaSlotStorage> + OwnerOf> UniqueFrame<M> {
             frame.wf_with_region(*old(regions)),
         ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             final(regions).slot_owners.dom() == old(regions).slot_owners.dom(),
     )]
     pub fn try_from_shared(mut frame: Frame<M>) -> Result<Self, Frame<M>> {

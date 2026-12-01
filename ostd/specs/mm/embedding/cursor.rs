@@ -105,6 +105,7 @@ pub axiom fn vm_space_cursor_embedded<'a, 'rcu>(
         // partial) keeps `VmStore::inv`'s coverage clauses chainable
         // across cursor methods.
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i].in_list_perm == old(regions).slot_owners[i].in_list_perm,
@@ -147,6 +148,7 @@ pub axiom fn vm_space_cursor_mut_embedded<'a, 'rcu>(
         // partial) keeps `VmStore::inv`'s coverage clauses chainable
         // across cursor methods.
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i].in_list_perm == old(regions).slot_owners[i].in_list_perm,
@@ -216,6 +218,7 @@ pub axiom fn cursor_query_embedded<'rcu>(
         final(owner).metaregion_sound(*final(regions)),
         !final(owner).popped_too_high,
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         res is None ==> forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i] == old(regions).slot_owners[i],
@@ -290,6 +293,7 @@ pub proof fn lemma_cursor_jump_embedded<'rcu>(
         // PTE writes, no leaf clone. Full `slot_owners` preservation,
         // same shape as `find_next`.
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i] == old(regions).slot_owners[i],
@@ -336,6 +340,7 @@ pub axiom fn cursor_mut_map_embedded<'rcu>(
         !final(owner).popped_too_high,
         final(tlb_model).inv(),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i].in_list_perm == old(regions).slot_owners[i].in_list_perm,
@@ -398,6 +403,7 @@ pub axiom fn cursor_mut_unmap_embedded<'rcu>(
         !final(owner).popped_too_high,
         final(tlb_model).inv(),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             {
@@ -465,6 +471,7 @@ pub(super) proof fn open_cursor_step<'a, 'rcu>(
     ensures
         final(regions).inv(),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i].in_list_perm == old(regions).slot_owners[i].in_list_perm,
@@ -513,6 +520,7 @@ pub(super) proof fn open_cursor_mut_step<'a, 'rcu>(
     ensures
         final(regions).inv(),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i].in_list_perm == old(regions).slot_owners[i].in_list_perm,
@@ -569,6 +577,7 @@ pub(super) proof fn cursor_query_step<'rcu>(
         final(regions).inv(),
         final(entry).owner.metaregion_sound(*final(regions)),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         res is None ==> forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i] == old(regions).slot_owners[i],
@@ -622,6 +631,7 @@ pub(super) proof fn cursor_find_next_step<'rcu>(
         final(regions).inv(),
         final(entry).owner.metaregion_sound(*final(regions)),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         // Full `slot_owners` preservation — `find_next` writes no PTE
         // and clones no leaf.
         forall|i: int|
@@ -652,6 +662,7 @@ pub(super) proof fn cursor_jump_step<'rcu>(
         final(regions).inv(),
         final(entry).owner.metaregion_sound(*final(regions)),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i] == old(regions).slot_owners[i],
@@ -682,6 +693,7 @@ pub(super) proof fn cursor_protect_next_step<'rcu>(
         final(regions).inv(),
         final(entry).owner.metaregion_sound(*final(regions)),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             final(regions).slot_owners[i] == old(regions).slot_owners[i],
@@ -714,6 +726,7 @@ pub(super) proof fn cursor_mut_regions_step<'rcu>(
         final(entry).owner.metaregion_sound(*final(regions)),
         final(tlb_model).inv(),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]
             {
@@ -786,6 +799,7 @@ pub(super) proof fn map_step<'rcu>(
         final(entry).owner.metaregion_sound(*final(regions)),
         final(tlb_model).inv(),
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
         // Mirror the strengthened `cursor_mut_map_embedded` ensures.
         forall|i: int|
             #![trigger final(regions).slot_owners[i]]

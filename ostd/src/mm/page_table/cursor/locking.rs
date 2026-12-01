@@ -26,6 +26,7 @@ use core::{marker::PhantomData, ops::Range, sync::atomic::Ordering};
 
 use align_ext::AlignExt;
 
+use crate::specs::mm::page_table::arena_tree::{bundles_wf, bundles_wf_at};
 use crate::{
     mm::{
         Vaddr, nr_subpage_per_huge, paddr_to_vaddr,
@@ -37,7 +38,7 @@ use crate::{
     task::atomic_mode::InAtomicMode,
 };
 use vstd_extra::drop_tracking::{DropObligation, ManuallyDrop, TrackDrop};
-use vstd_extra::resource::flat_tree::{LockedTree, LockedValue, tree_wf, tree_wf_at};
+use vstd_extra::resource::flat_tree::LockedValue;
 
 verus! {
 
@@ -59,6 +60,7 @@ broadcast use group_ghost_tree_lemmas;
         old(guards).held.dom() == Set::<usize>::empty(),
     ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) && old(regions).ref_count(idx) != REF_COUNT_UNUSED ==>
                     final(regions).slot_owners[idx] == old(regions).slot_owners[idx],
@@ -146,6 +148,7 @@ pub fn lock_range<'rcu, C: PageTableConfig>(
             pt_own.0.subtree_satisfies(pt_own.0.value().path, node_unguarded::<C>(*old(guards))),
             old(guards).held.dom() == Set::<usize>::empty(),
             regions.slots == old(regions).slots,
+            regions.parentage == old(regions).parentage,
             forall|idx: int| #![trigger regions.slot_owners[idx]]
                 old(regions).contains(idx) && old(regions).ref_count(idx) != REF_COUNT_UNUSED ==>
                     regions.slot_owners[idx] == old(regions).slot_owners[idx],
@@ -404,6 +407,7 @@ pub open spec fn guard_range_unborrowed<'rcu, C: PageTableConfig>(
         final(regions).inv(),
         final(regions).slot_owners == old(regions).slot_owners,
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
 )]
 // TODO: This body verifies, but it is marked `external_body` because it does
 // not match upstream exactly: upstream forgets the path guards top-down, in a
@@ -645,6 +649,7 @@ pub open spec fn locked_subtree_ready<'rcu, C: PageTableConfig>(
         old(cursor_own).cells == Map::<usize, PtLockCell>::empty(),
     ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) && old(regions).ref_count(idx) != REF_COUNT_UNUSED ==>
                     final(regions).slot_owners[idx] == old(regions).slot_owners[idx],
@@ -1350,7 +1355,7 @@ pub open spec fn node_cell_held<C: PageTableConfig>(
 ) -> bool {
     &&& cells.contains_key(node.slot_vaddr())
     &&& cells[node.slot_vaddr()].lock_const() == node.meta_value().lock.constant()
-    &&& cells[node.slot_vaddr()].inv_cell()
+    &&& cells[node.slot_vaddr()].inv_bundle()
 }
 
 /// Like [`dfs_locked_below`], with the weaker [`node_cell_held`]: what the
@@ -1819,6 +1824,7 @@ proof fn lemma_guard_node_vaddr<'rcu, C: PageTableConfig>(owner: CursorOwner<'rc
         final(regions).inv(),
         final(regions).slot_owners == old(regions).slot_owners,
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
 )]
 #[verifier::spinoff_prover]
 #[verifier::exec_allows_no_decreases_clause]
@@ -1881,6 +1887,7 @@ fn dfs_acquire_lock<'rcu, C: PageTableConfig>(
             regions.inv(),
             regions.slot_owners == regions0.slot_owners,
             regions.slots == regions0.slots,
+            regions.parentage == regions0.parentage,
             guards.cells_wf(*cells),
             cells_extend(cells0, *cells),
             forall|a: usize| #[trigger]
@@ -2323,16 +2330,10 @@ proof fn lemma_dfs_unlocked_below_shrink<C: PageTableConfig>(
     }
 }
 
-/// A subtree of held page table lock cells, as a [`flat_tree`] tree.
+/// A subtree of held page table lock bundles, as a ghost tree.
 ///
-/// [`flat_tree`]: vstd_extra::resource::flat_tree
-pub type PtLockedTree = LockedTree<
-    PtLockPayload,
-    Paddr,
-    crate::specs::mm::frame::meta_owners::PtLockConsts,
-    NR_ENTRIES,
-    NR_LEVELS,
->;
+/// [`PtHeldTree`]: crate::specs::mm::page_table::arena_tree::PtHeldTree
+pub type PtLockedTree = crate::specs::mm::page_table::arena_tree::PtHeldTree;
 
 /// The lock cells in `cells` of the nodes of `t`, assembled into a tree: the
 /// root node's cell and, below it, the cells of the locked page-table nodes
@@ -2477,7 +2478,7 @@ proof fn lemma_locked_cells_wf<C: PageTableConfig>(
         depth == t.value().node().level(),
     ensures
         locked_cells_at(t, cells, depth).inv(),
-        tree_wf_at(locked_cells_at(t, cells, depth), depth),
+        bundles_wf_at(locked_cells_at(t, cells, depth), depth),
     decreases depth,
 {
     let lt = locked_cells_at(t, cells, depth);
@@ -2488,10 +2489,10 @@ proof fn lemma_locked_cells_wf<C: PageTableConfig>(
     assert(t.value().metaregion_sound(regions));
     reveal(PageTablePageMeta::lock_consts_wf);
     assert(lt.value() == cell);
-    node.lemma_holds_inv_cell(cell);
+    node.lemma_holds_inv_bundle(cell);
     reveal(PageTablePageMeta::lock_consts_wf);
     assert(lt.level() == lvl);
-    assert(lt.value().inv_cell());
+    assert(lt.value().inv_bundle());
     assert forall|i: int|
         #![trigger lt.children()[i]]
         0 <= i < NR_ENTRIES && lt.has_child(i) implies {
@@ -2499,7 +2500,7 @@ proof fn lemma_locked_cells_wf<C: PageTableConfig>(
         &&& lt.child(i) == locked_cells_at(t.child(i), cells, (depth - 1) as nat)
         &&& lt.child(i).level() == lvl + 1
         &&& lt.child(i).inv()
-        &&& tree_wf_at(lt.child(i), (depth - 1) as nat)
+        &&& bundles_wf_at(lt.child(i), (depth - 1) as nat)
         &&& lt.value().value().child_key(i) == Some(lt.child(i).value().key())
     } by {
         PageTableOwner(t).pt_inv_unroll(i);
@@ -2646,7 +2647,7 @@ pub open spec fn dfs_locked_flat<C: PageTableConfig>(
     va_range: Range<Vaddr>,
 ) -> bool {
     node_cell_ok(t.value().node(), cells) ==> {
-        &&& tree_wf(locked_cells(t, cells))
+        &&& bundles_wf(locked_cells(t, cells))
         &&& locked_complete_in_range::<C>(
             locked_cells(t, cells),
             node_va as int,
@@ -2805,6 +2806,7 @@ pub open spec fn children_no_guard<C: PageTableConfig>(t: OwnerSubtree<C>, guard
         final(regions).inv(),
         final(regions).slot_owners == old(regions).slot_owners,
         final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
 )]
 #[verifier::spinoff_prover]
 #[verifier::exec_allows_no_decreases_clause]
@@ -2872,6 +2874,7 @@ unsafe fn dfs_release_lock<'rcu, C: PageTableConfig>(
                 regions.inv(),
                 regions.slot_owners == regions0.slot_owners,
                 regions.slots == regions0.slots,
+                regions.parentage == regions0.parentage,
                 guards.cells_wf(*cells),
                 forall|a: usize| #[trigger]
                     cells.contains_key(a) ==> cells0.contains_key(a) && cells[a] == cells0[a],

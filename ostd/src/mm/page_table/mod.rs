@@ -78,6 +78,7 @@ pub trait RCClone: Sized {
             self.clone_ensures(*old(perm), *final(perm), res),
             final(perm).inv(),
             final(perm).slots == old(perm).slots,
+            final(perm).parentage == old(perm).parentage,
             final(perm).slot_owners.dom() == old(perm).slot_owners.dom(),
     ;
 }
@@ -1217,6 +1218,7 @@ impl<C: PageTableConfig> PageTable<C> {
             old(guards).held.dom() == Set::<usize>::empty(),
         ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) && old(regions).ref_count(idx) != REF_COUNT_UNUSED ==>
                     final(regions).slot_owners[idx] == old(regions).slot_owners[idx],
@@ -1280,6 +1282,7 @@ impl<C: PageTableConfig> PageTable<C> {
             old(guards).held.dom() == Set::<usize>::empty(),
         ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) && old(regions).ref_count(idx) != REF_COUNT_UNUSED ==>
                     final(regions).slot_owners[idx] == old(regions).slot_owners[idx],

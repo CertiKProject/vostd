@@ -321,6 +321,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                     old(regions).slot_owners[idx],
                 ),
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int| #![trigger final(regions).slot_owners[idx].usage]
                 old(regions).contains(idx) ==>
                     final(regions).slot_owners[idx].usage == old(regions).slot_owners[idx].usage,
@@ -522,6 +523,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             (final(parent_owner).metadata == old(parent_owner).metadata && final(parent_owner).metadata_id == old(parent_owner).metadata_id),
             final(parent_owner).holds(*final(parent_cell)),
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             final(self).invariants(final(owner).value(), *final(regions)),
             final(self).parent_perms_preserved(*old(parent_owner), *final(parent_owner)),
             final(self).idx == old(self).idx,
@@ -575,7 +577,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             // The new node's lock cell, now held.
             res is Some <==> new_cell@ is Some,
             new_cell@ matches Some(c) ==> {
-                &&& c.inv_cell()
+                &&& c.inv_bundle()
                 &&& final(owner).value().node().holds(c)
                 &&& final(owner).value().node().count_consistent(c)
                 &&& final(guards).held == old(guards).held.insert(
@@ -849,11 +851,12 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             final(parent_owner).metadata == old(parent_owner).metadata,
             final(parent_owner).metadata_id == old(parent_owner).metadata_id,
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             final(self).node.inner.slot_vaddr() == old(self).node.inner.slot_vaddr(),
             // The new node's lock cell, now held.
             res is Some <==> new_cell@ is Some,
             new_cell@ matches Some(c) ==> {
-                &&& c.inv_cell()
+                &&& c.inv_bundle()
                 &&& final(owner).value().node().holds(c)
                 &&& final(owner).value().node().count_consistent(c)
                 &&& final(guards).held == old(guards).held.insert(
@@ -1351,7 +1354,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                 };
             }
             proof {
-                owner.value().node().lemma_holds_inv_cell(lock_cell);
+                owner.value().node().lemma_holds_inv_bundle(lock_cell);
             }
             proof_with!(|= Tracked(Some(lock_cell)));
             Some(pt_lock_guard)
@@ -1630,6 +1633,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
                     old(regions).slot_owners[slot],
                 ),
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|slot: int| #![trigger final(regions).slot_owners[slot].usage]
                 old(regions).contains(slot) ==>
                     final(regions).slot_owners[slot].usage == old(regions).slot_owners[slot].usage,
@@ -1814,6 +1818,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             (final(parent_owner).metadata == old(parent_owner).metadata && final(parent_owner).metadata_id == old(parent_owner).metadata_id),
             final(parent_owner).holds(*final(parent_cell)),
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             final(owner).inv(),
             final(owner).value().is_node(),
             final(owner).value().node_permission is Some,
@@ -1887,7 +1892,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
                     == old(parent_owner).slot_view@[j],
             *final(self) == *old(self),
             // The new node's lock cell, now held.
-            new_cell@.inv_cell(),
+            new_cell@.inv_bundle(),
             final(owner).value().node().holds(new_cell@),
             final(owner).value().node().count_consistent(new_cell@),
             final(guards).held == old(guards).held.insert(

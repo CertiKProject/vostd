@@ -1,5 +1,6 @@
 #![allow(hidden_glob_reexports)]
 
+pub mod arena_tree;
 pub mod cursor;
 pub mod mapping_set_lemmas;
 pub mod node;

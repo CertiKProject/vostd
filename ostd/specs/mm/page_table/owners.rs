@@ -74,6 +74,82 @@ pub open spec fn vaddr_of<C: PageTableConfig>(path: TreePath<NR_ENTRIES>) -> usi
     (vaddr::<C>(path) + page_table_coverage_start_spec::<C>()) as usize
 }
 
+/// How many addresses the node at `path` covers.
+pub open spec fn span_of<C: PageTableConfig>(path: TreePath<NR_ENTRIES>) -> int {
+    page_size::<C>((C::NR_LEVELS + 1 - path.len()) as PagingLevel) as int
+}
+
+/// Whether the addresses the node at `path` covers overlap `va`.
+pub open spec fn va_overlaps<C: PageTableConfig>(
+    va_start: int,
+    va_end: int,
+    path: TreePath<NR_ENTRIES>,
+) -> bool {
+    &&& (vaddr_of::<C>(path) as int) < va_end
+    &&& va_start < (vaddr_of::<C>(path) as int) + span_of::<C>(path)
+}
+
+/// The [`Scope`](crate::specs::mm::page_table::arena_tree::Scope) of a locked
+/// virtual-address range: a node is in scope when the addresses it covers
+/// overlap the range.
+///
+/// Nothing is clipped on the way down. The predicate is evaluated at the
+/// node's own path, so narrowing follows from [`lemma_va_scope_child`]
+/// instead of being threaded through the recursion as
+/// `locked_complete_in_range` does.
+pub open spec fn va_scope<C: PageTableConfig>(
+    va_start: int,
+    va_end: int,
+) -> crate::specs::mm::page_table::arena_tree::Scope {
+    |path: TreePath<NR_ENTRIES>| va_overlaps::<C>(va_start, va_end, path)
+}
+
+/// A child's addresses lie inside its parent's, so being in range is
+/// upward-closed: a node in scope has every ancestor in scope.
+///
+/// This is the clipping that `locked_complete_in_range` threads explicitly.
+pub proof fn lemma_va_scope_child<C: PageTableConfig>(
+    va_start: int,
+    va_end: int,
+    path: TreePath<NR_ENTRIES>,
+    i: int,
+)
+    requires
+        path.inv(),
+        path.len() < C::NR_LEVELS,
+        0 <= i < NR_ENTRIES,
+        va_overlaps::<C>(va_start, va_end, path.push_tail(i)),
+    ensures
+        va_overlaps::<C>(va_start, va_end, path),
+{
+    broadcast use {
+        TreePath::lemma_push_tail_len,
+        TreePath::lemma_push_tail_preserves_inv,
+        TreePath::lemma_index_satisfies_elem_inv,
+    };
+
+    C::lemma_paging_consts_properties();
+    C::lemma_page_table_config_constant_properties();
+    crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
+    lemma_page_size_next::<PagingConsts>((C::NR_LEVELS - path.len()) as PagingLevel);
+
+    PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, i);
+    lemma_vaddr_of_eq_int::<C>(path);
+    lemma_vaddr_of_eq_int::<C>(path.push_tail(i));
+
+    let child_span = page_size::<C>((C::NR_LEVELS - path.len()) as PagingLevel) as int;
+    assert(span_of::<C>(path.push_tail(i)) == child_span);
+    assert(span_of::<C>(path) == NR_ENTRIES * child_span);
+    assert(vaddr_of::<C>(path.push_tail(i)) as int == vaddr_of::<C>(path) as int + i * child_span);
+    assert(child_span >= 0);
+    assert(i * child_span + child_span == (i + 1) * child_span) by {
+        vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(child_span, i, 1);
+    }
+    assert((i + 1) * child_span <= NR_ENTRIES * child_span) by {
+        vstd::arithmetic::mul::lemma_mul_inequality(i + 1, NR_ENTRIES as int, child_span);
+    }
+}
+
 /// A valid path fits within the address space covered by the configured levels.
 #[verifier::spinoff_prover]
 pub proof fn lemma_vaddr_strict_bound<C: PageTableConfig>(path: TreePath<NR_ENTRIES>)

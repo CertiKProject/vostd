@@ -209,6 +209,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             item.clone_ensures(*old(regions), *final(regions), res),
             final(regions).inv(),
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             final(regions).slot_owners.dom() == old(regions).slot_owners.dom(),
             C::item_into_raw(*item).3@ is Some ==> {
                 old(regions).inc_frame_reference_region_spec(pa, *final(regions))
@@ -244,6 +245,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             old(guards).held.dom() == Set::<usize>::empty(),
         ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) && old(regions).ref_count(idx) != REF_COUNT_UNUSED ==>
                     final(regions).slot_owners[idx] == old(regions).slot_owners[idx],
@@ -1303,7 +1305,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                         // Put the parent's cell back, and keep the new node's.
                         let ghost new_addr = child_owner.value().node().slot_vaddr();
                         let tracked new_cell = split_cell.tracked_unwrap();
-                        continuation.entry_own.node().lemma_holds_inv_cell(parent_cell);
+                        continuation.entry_own.node().lemma_holds_inv_bundle(parent_cell);
                         guards_pre_split.lemma_cells_wf_replace(
                             cells_pre_split,
                             parent_addr,
@@ -1633,6 +1635,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 final(owner).set_va_in_node(final(self).barrier_va.end).inv(),
             // Slots and slot_owners fully unchanged (pop_level is purely cursor manipulation).
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int|
                 #![trigger final(regions).slot_owners[idx]]
                 final(regions).slot_owners[idx] == old(regions).slot_owners[idx],
@@ -2195,7 +2198,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         }
 
         proof {
-            parent_owner.lemma_holds_inv_cell(parent_cell);
+            parent_owner.lemma_holds_inv_bundle(parent_cell);
             guards.lemma_cells_wf_replace(owner0.cells, parent_addr, parent_cell);
             owner.cells.tracked_insert(parent_addr, parent_cell);
         }
@@ -2253,6 +2256,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             old(guards).held.dom() == Set::<usize>::empty(),
         ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) && old(regions).ref_count(idx) != REF_COUNT_UNUSED ==>
                     final(regions).slot_owners[idx] == old(regions).slot_owners[idx],
@@ -2538,6 +2542,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             level >= 1,
         ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             final(self).0.invariants(*final(owner), *final(regions), *final(guards)),
             final(owner).va == old(owner).va,
             final(self).0.guard_level == old(self).0.guard_level,
@@ -2590,6 +2595,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         #[verus_spec(
             invariant
                 regions.slots == old(regions).slots,
+                regions.parentage == old(regions).parentage,
                 owner.inv(),
                 owner0.inv(),
                 owner.va == owner0.va,
@@ -2777,7 +2783,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                     let ghost new_child_value = child_owner.value();
                     proof {
                         // Put the parent's cell back, and keep the new node's.
-                        parent_owner.lemma_holds_inv_cell(parent_cell);
+                        parent_owner.lemma_holds_inv_bundle(parent_cell);
                         guards_pre_none.lemma_cells_wf_replace(cells_pre, parent_addr, parent_cell);
                         guards_pre_none.lemma_cells_wf_insert(
                             *guards,
@@ -2954,7 +2960,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                         // Put the parent's cell back, and keep the new node's.
                         let ghost new_addr = child_owner.value().node().slot_vaddr();
                         let tracked new_cell = split_cell.tracked_unwrap();
-                        parent_owner.lemma_holds_inv_cell(parent_cell);
+                        parent_owner.lemma_holds_inv_bundle(parent_cell);
                         guards_before_split.lemma_cells_wf_replace(
                             cells_pre_split,
                             parent_addr,
@@ -3097,6 +3103,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             allowed_to_panic_if(old(self).map_panic_conditions(item)),
         ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) && old(regions).ref_count(idx) != REF_COUNT_UNUSED ==> {
                     &&& final(regions).slot_owners[idx].metadata_perm.id()
@@ -3746,6 +3753,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             ),
         ensures
             final(regions).slots == old(regions).slots,
+            final(regions).parentage == old(regions).parentage,
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) ==> {
                     &&& final(regions).slot_owners[idx].metadata_perm.id()
@@ -3905,7 +3913,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         };
 
         proof {
-            continuation.entry_own.node().lemma_holds_inv_cell(parent_cell);
+            continuation.entry_own.node().lemma_holds_inv_bundle(parent_cell);
             guards.lemma_cells_wf_replace(owner0.cells, parent_addr, parent_cell);
             owner.cells.tracked_insert(parent_addr, parent_cell);
         }

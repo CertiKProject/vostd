@@ -25,6 +25,18 @@ verus! {
 pub tracked struct MetaRegionOwners {
     pub slots: Map<int, &'static ExposedPointsTo<MetaSlot>>,
     pub slot_owners: Map<int, MetaSlotOwner>,
+    /// The parentage authority: the paddr-keyed map that page table node
+    /// tickets ([`PtParentage`]) are minted from.
+    ///
+    /// Here because this is the exclusive ghost state already threaded
+    /// through every frame allocation, so a node can be given its ticket
+    /// where it is born and no new serialization is introduced. A key is
+    /// present exactly while some page table node at that address is alive,
+    /// so two tickets naming one address are the same ticket -- which is
+    /// what makes a locked collection of nodes a tree rather than a DAG.
+    ///
+    /// [`PtParentage`]: crate::specs::mm::page_table::arena_tree::PtParentage
+    pub parentage: vstd::resource::map::GhostMapAuth<Paddr, nat>,
 }
 
 impl Inv for MetaRegionOwners {
@@ -54,6 +66,69 @@ impl Inv for MetaRegionOwners {
 }
 
 impl MetaRegionOwners {
+    /// The authority that this region's page table node tickets come from.
+    pub open spec fn parentage_auth(self) -> vstd::resource::Loc {
+        self.parentage.id()
+    }
+
+    /// Mints the parentage ticket of a page table node freshly allocated at
+    /// `paddr`, for a node at flat-tree level `level`.
+    ///
+    /// Takes the whole region because minting is the act of recording that
+    /// `paddr` is now a live page table node: the ticket and the key are
+    /// created together, and only the holder of the region can do it.
+    ///
+    /// Freshness is the caller's to prove. Deriving it from this region's
+    /// invariant would mean stating there that a key exists exactly while a
+    /// live page table node sits at that address -- which is true, and is
+    /// what makes a physical address reusable, but it puts a release
+    /// obligation on every path that returns a slot to unused. `UniqueFrame`
+    /// is generic over its metadata and so instantiates at
+    /// `PageTablePageMeta`, so those paths really can be holding a node's
+    /// ticket and cannot discharge it locally. That belongs with
+    /// [`Self::tracked_release_parentage`] and the frame teardown paths, not
+    /// here.
+    pub proof fn tracked_mint_parentage(
+        tracked &mut self,
+        paddr: Paddr,
+        level: nat,
+    ) -> (tracked res: crate::specs::mm::page_table::arena_tree::PtParentage)
+        requires
+            !old(self).parentage@.contains_key(paddr),
+        ensures
+            *final(self) == (MetaRegionOwners { parentage: final(self).parentage, ..*old(self) }),
+            final(self).parentage_auth() == old(self).parentage_auth(),
+            final(self).parentage@ == old(self).parentage@.insert(paddr, level),
+            res.auth() == final(self).parentage_auth(),
+            res.paddr() == paddr,
+            res.level() == level,
+    {
+        crate::specs::mm::page_table::arena_tree::PtParentage::tracked_new(
+            &mut self.parentage,
+            paddr,
+            level,
+        )
+    }
+
+    /// Hands a node's ticket back, retiring its key.
+    ///
+    /// The dual of [`Self::tracked_mint_parentage`], and the reason a
+    /// physical address can be reused: the ticket is linear, so a node that
+    /// dies can only do so by giving up the right to be anyone's child.
+    pub proof fn tracked_release_parentage(
+        tracked &mut self,
+        tracked ticket: crate::specs::mm::page_table::arena_tree::PtParentage,
+    )
+        requires
+            ticket.auth() == old(self).parentage_auth(),
+        ensures
+            *final(self) == (MetaRegionOwners { parentage: final(self).parentage, ..*old(self) }),
+            final(self).parentage_auth() == old(self).parentage_auth(),
+            final(self).parentage@ == old(self).parentage@.remove(ticket.paddr()),
+    {
+        ticket.tracked_into_auth(&mut self.parentage);
+    }
+
     /// Returns whether the slot permission and its corresponding owner are both present.
     pub open spec fn contains(self, index: int) -> bool {
         &&& self.slot_owners.contains_key(index)

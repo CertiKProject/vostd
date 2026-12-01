@@ -404,7 +404,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
         ensures
             cells.contains_key(self.slot_vaddr()),
             cells[self.slot_vaddr()].lock_const() == self.meta_value().lock.constant(),
-            cells[self.slot_vaddr()].inv_cell(),
+            cells[self.slot_vaddr()].inv_bundle(),
     {
         assert(guards.held.dom().contains(self.slot_vaddr()));
     }
@@ -425,7 +425,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
             self.pte_view.id() == self.meta_value().lock.constant().consts.pte_model_id,
             self.slot_view.id() == self.meta_value().lock.constant().consts.slot_model_id,
             lock_key_wf(self.meta_value(), self.slot_index),
-            cell.inv_cell(),
+            cell.inv_bundle(),
             cell.lock_const() == self.meta_value().lock.constant(),
         ensures
             self.holds(*cell),
@@ -438,10 +438,10 @@ impl<C: PageTableConfig> NodeOwner<C> {
         lemma_count_where_raw::<C::E>(self.pte_view@, self.pte_view@.len() as int);
     }
 
-    /// The other direction of [`Self::tracked_lemma_holds`]: a cell that this
-    /// node holds, and whose `nr_children` is consistent, is ready to be
+    /// The other direction of [`Self::tracked_lemma_holds`]: a bundle that
+    /// this node holds, and whose `nr_children` is consistent, is ready to be
     /// unlocked.
-    pub proof fn lemma_holds_inv_cell(self, cell: PtLockCell)
+    pub proof fn lemma_holds_inv_bundle(self, cell: PtLockCell)
         requires
             self.inv(),
             self.meta_value().lock_wf(),
@@ -449,7 +449,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
             self.holds(cell),
             self.count_consistent(cell),
         ensures
-            cell.inv_cell(),
+            cell.inv_bundle(),
     {
         reveal(crate::mm::page_table::PageTablePageMeta::lock_consts_wf);
         reveal(lock_key_wf);
@@ -488,6 +488,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
             }),
             final(cell).loc() == old(cell).loc(),
             final(cell).level() == old(cell).level(),
+            final(cell).tickets() == old(cell).tickets(),
     {
         let tracked payload = cell.tracked_borrow_mut_value();
         payload.slot_auth.agree(&self.slot_view);
@@ -535,6 +536,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
             }),
             final(cell).loc() == old(cell).loc(),
             final(cell).level() == old(cell).level(),
+            final(cell).tickets() == old(cell).tickets(),
     {
         let ghost x0 = x;
         let tracked payload = cell.tracked_borrow_mut_value();
@@ -579,6 +581,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
             }),
             final(cell).loc() == old(cell).loc(),
             final(cell).level() == old(cell).level(),
+            final(cell).tickets() == old(cell).tickets(),
     {
         let tracked payload = cell.tracked_borrow_mut_value();
         payload.slot_auth.agree(&self.slot_view);
@@ -626,6 +629,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
             }),
             final(cell).loc() == old(cell).loc(),
             final(cell).level() == old(cell).level(),
+            final(cell).tickets() == old(cell).tickets(),
     {
         let ghost x0 = x;
         let tracked payload = cell.tracked_borrow_mut_value();
@@ -651,6 +655,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
             final(self).slot_view == old(self).slot_view,
             final(cell).loc() == old(cell).loc(),
             final(cell).level() == old(cell).level(),
+            final(cell).tickets() == old(cell).tickets(),
             final(cell).value() == (PtLockPayload {
                 pte_auth: final(cell).value().pte_auth,
                 ..old(cell).value()

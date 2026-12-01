@@ -11,7 +11,7 @@ use vstd_extra::{
     ghost_tree::TreePath,
     ownership::*,
     raw_ptr::{ExposedPointsTo, ptr_from_addr, ptr_ref},
-    resource::flat_tree::{LockConst, LockedValue, NodeCell},
+    resource::flat_tree::{LockConst, LockedValue},
     resource::ghost_resource::count_auth::{Count, CountResource},
 };
 
@@ -126,6 +126,15 @@ pub ghost struct PtLockConsts {
     pub pte_model_id: Loc,
     /// The id of the node's slot-snapshot ghost variable.
     pub slot_model_id: Loc,
+    /// The parentage authority of the page table this node belongs to.
+    ///
+    /// Public, because a parent that locks a child must be able to tell that
+    /// the child answers to the same authority as its own tickets: that is
+    /// what [`tree_wf`] requires of a grafted child, and there is no local
+    /// witness for it.
+    ///
+    /// [`tree_wf`]: crate::specs::mm::page_table::arena_tree::tree_wf
+    pub parentage_auth: Loc,
     /// The paging level of the node.
     pub pt_level: PagingLevel,
     /// Whether a PTE, given by its bytes, is present.
@@ -167,6 +176,17 @@ pub tracked struct PtLockPayload {
     /// to, by slot. Replacing a PTE moves its token, so only the lock holder
     /// can.
     pub node_tokens: Map<int, FracMetadataPerm>,
+    /// Where this node's parentage tickets
+    /// ([`PtBundle::tickets`]) come from: the paddr-keyed authority of the
+    /// page table this node belongs to.
+    ///
+    /// In the payload and not in [`PtLockConsts`] on purpose. Nothing public
+    /// needs it: it is compared only between bundles that are held together,
+    /// which is where two subtrees are joined and so where their tickets must
+    /// be known to come from one authority.
+    ///
+    /// [`PtBundle::tickets`]: crate::specs::mm::page_table::arena_tree::PtBundle::tickets
+    pub ghost parentage_auth: vstd::resource::Loc,
     /// The item permissions of the tracked frames this node's PTEs map, by
     /// slot. Mapping and unmapping move them, so only the lock holder can.
     pub frame_perms: Map<int, FrameRawPerms>,
@@ -186,6 +206,7 @@ impl LockedValue<Paddr, PtLockConsts> for PtLockPayload {
             stray_id: self.meta.stray.id(),
             pte_model_id: self.pte_auth.id(),
             slot_model_id: self.slot_auth.id(),
+            parentage_auth: self.parentage_auth,
             pt_level: self.pt_level,
             is_present: self.is_present,
             child_of: self.child_of,
@@ -218,9 +239,16 @@ impl LockedValue<Paddr, PtLockConsts> for PtLockPayload {
     }
 }
 
-/// The cell a page table node lock holds while free. The root of a page table
-/// is at flat-tree depth `0` and level-1 nodes at depth `NR_LEVELS - 1`.
-pub type PtLockCell = NodeCell<PtLockPayload, Paddr, PtLockConsts, NR_ENTRIES, NR_LEVELS>;
+/// The bundle a page table node lock holds while free. The root of a page
+/// table is at flat-tree depth `0` and level-1 nodes at depth `NR_LEVELS - 1`.
+///
+/// A [`PtBundle`] is a `flat_tree::NodeCell` plus the parentage tickets of
+/// the children its PTEs point to; with no tickets taken it is exactly the
+/// cell it replaces, which is why this alias can be re-pointed on its own.
+/// The name is kept while the callers still speak of cells.
+///
+/// [`PtBundle`]: crate::specs::mm::page_table::arena_tree::PtBundle
+pub type PtLockCell = crate::specs::mm::page_table::arena_tree::PtBundle;
 
 /// The invariant of the page table node lock (see [`PageTableLock`]).
 pub struct PtLockPred;
@@ -228,7 +256,10 @@ pub struct PtLockPred;
 impl AtomicInvariantPredicate<PtLockConst, u8, Option<PtLockCell>> for PtLockPred {
     /// When the lock is free (`0`), it stores the [`PtLockCell`] whose identity
     /// is the constant, and which can be unlocked. When it is held (`1`), the
-    /// cell is with the lock holder. This is [`flat_tree::CellPred`] on a `u8`.
+    /// bundle is with the lock holder. This is [`flat_tree::CellPred`] on a
+    /// `u8`, and says nothing about tickets: that is
+    /// [`tickets_match`](crate::specs::mm::page_table::arena_tree::tickets_match),
+    /// which only assembled trees owe.
     ///
     /// [`flat_tree::CellPred`]: vstd_extra::resource::flat_tree::CellPred
     open spec fn atomic_inv(k: PtLockConst, v: u8, g: Option<PtLockCell>) -> bool {
@@ -237,7 +268,7 @@ impl AtomicInvariantPredicate<PtLockConst, u8, Option<PtLockCell>> for PtLockPre
             Some(c) => {
                 &&& v == 0
                 &&& c.lock_const() == k
-                &&& c.inv_cell()
+                &&& c.inv_bundle()
             },
         }
     }
