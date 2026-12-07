@@ -3280,6 +3280,550 @@ unsafe fn dfs_release_lock<'rcu, C: PageTableConfig>(
     }
 }
 
+/// `pt` is a well-formed page-table subtree located at `path`.
+pub open spec fn pt_at<C: PageTableConfig>(pt: PageTableOwner<C>, path: TreePath<NR_ENTRIES>) -> bool {
+    &&& pt.pt_inv()
+    &&& path.inv()
+    &&& path.len() <= C::NR_LEVELS
+    &&& path.len() == pt.0.level()
+    &&& pt.0.value().parent_level == (C::NR_LEVELS + 1 - pt.0.level()) as PagingLevel
+}
+
+/// The mappings below the `j`-th child of `t`, where `t` is located at `path`.
+pub open spec fn child_mappings<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    path: TreePath<NR_ENTRIES>,
+    j: int,
+) -> Set<Mapping> {
+    PageTableOwner(t.child(j)).view_rec(path.push_tail(j))
+}
+
+/// The union of the mappings below the first `n` children of `t`.
+pub open spec fn children_mappings_upto<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    path: TreePath<NR_ENTRIES>,
+    n: int,
+) -> Set<Mapping>
+    decreases n,
+{
+    if n <= 0 {
+        Set::empty()
+    } else {
+        children_mappings_upto(t, path, n - 1).union(child_mappings(t, path, n - 1))
+    }
+}
+
+/// The sum of the mapping counts below the first `n` children of `t`.
+pub open spec fn children_mappings_len_upto<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    path: TreePath<NR_ENTRIES>,
+    n: int,
+) -> nat
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else {
+        children_mappings_len_upto(t, path, n - 1) + child_mappings(t, path, n - 1).len()
+    }
+}
+
+/// Facts about the `j`-th child of a node located at `path`.
+proof fn lemma_pt_at_child<C: PageTableConfig>(
+    pt: PageTableOwner<C>,
+    path: TreePath<NR_ENTRIES>,
+    j: int,
+)
+    requires
+        pt_at(pt, path),
+        pt.0.value().is_node(),
+        0 <= j < NR_ENTRIES,
+    ensures
+        path.len() < C::NR_LEVELS,
+        pt.0.has_child(j),
+        PageTableOwner::<C>::pt_edge_at(pt.0, j),
+        pt.0.child(j).inv(),
+        pt.0.child(j).value().inv(),
+        pt.0.child(j).level() == pt.0.level() + 1,
+        pt.0.child(j).value().parent_level == pt.0.value().node().level(),
+        pt_at(PageTableOwner(pt.0.child(j)), path.push_tail(j)),
+{
+    C::lemma_paging_consts_properties();
+    pt.pt_inv_unroll(j);
+    assert(pt.0.value().inv());
+    assert(pt.0.value().parent_level == pt.0.value().node().level() + 1);
+    assert(pt.0.value().node().level() >= 1);
+    assert(path.len() < C::NR_LEVELS);
+    assert(pt.0.children()[j] is Some);
+    assert(pt.0.child(j).inv());
+    path.lemma_push_tail_len(j);
+    path.lemma_push_tail_preserves_inv(j);
+    assert(pt.0.child(j).value().parent_level == (C::NR_LEVELS + 1 - pt.0.child(j).level()) as PagingLevel);
+}
+
+/// The same mapping cannot lie below two different children.
+proof fn lemma_child_mappings_disjoint<C: PageTableConfig>(
+    pt: PageTableOwner<C>,
+    path: TreePath<NR_ENTRIES>,
+    j: int,
+    k: int,
+    m: Mapping,
+)
+    requires
+        pt_at(pt, path),
+        pt.0.value().is_node(),
+        0 <= j < NR_ENTRIES,
+        0 <= k < NR_ENTRIES,
+        j != k,
+        child_mappings(pt.0, path, j).contains(m),
+        child_mappings(pt.0, path, k).contains(m),
+    ensures
+        false,
+{
+    lemma_pt_at_child(pt, path, j);
+    lemma_pt_at_child(pt, path, k);
+    PageTableOwner(pt.0.child(j)).lemma_view_rec_vaddr_range(path.push_tail(j), m);
+    PageTableOwner(pt.0.child(k)).lemma_view_rec_vaddr_range(path.push_tail(k), m);
+    let size = crate::mm::page_size::<C>((C::NR_LEVELS - path.len()) as PagingLevel);
+    crate::specs::mm::page_table::sibling_paths_disjoint::<C>(path, j, k, size);
+    crate::specs::mm::page_table::lemma_vaddr_of_eq_int::<C>(path.push_tail(j));
+    crate::specs::mm::page_table::lemma_vaddr_of_eq_int::<C>(path.push_tail(k));
+}
+
+/// The union of the first `n` children's mappings is a disjoint union.
+proof fn lemma_children_mappings_upto<C: PageTableConfig>(
+    pt: PageTableOwner<C>,
+    path: TreePath<NR_ENTRIES>,
+    n: int,
+)
+    requires
+        pt_at(pt, path),
+        pt.0.value().is_node(),
+        0 <= n <= NR_ENTRIES,
+        forall|j: int| 0 <= j < NR_ENTRIES ==> #[trigger] child_mappings(pt.0, path, j).finite(),
+    ensures
+        children_mappings_upto(pt.0, path, n).finite(),
+        children_mappings_upto(pt.0, path, n).len() == children_mappings_len_upto(pt.0, path, n),
+        forall|m: Mapping|
+            #[trigger] children_mappings_upto(pt.0, path, n).contains(m) <==> exists|j: int|
+                0 <= j < n && #[trigger] child_mappings(pt.0, path, j).contains(m),
+    decreases n,
+{
+    if n > 0 {
+        lemma_children_mappings_upto(pt, path, n - 1);
+        let a = children_mappings_upto(pt.0, path, n - 1);
+        let b = child_mappings(pt.0, path, n - 1);
+        assert(a.disjoint(b)) by {
+            assert forall|m: Mapping| a.contains(m) implies !b.contains(m) by {
+                if b.contains(m) {
+                    let j = choose|j: int|
+                        0 <= j < n - 1 && #[trigger] child_mappings(pt.0, path, j).contains(m);
+                    lemma_child_mappings_disjoint(pt, path, j, n - 1, m);
+                }
+            };
+        };
+        vstd::set_lib::lemma_set_disjoint_lens(a, b);
+        assert forall|m: Mapping|
+            #[trigger] children_mappings_upto(pt.0, path, n).contains(m) <==> exists|j: int|
+                0 <= j < n && #[trigger] child_mappings(pt.0, path, j).contains(m) by {
+            if exists|j: int| 0 <= j < n && #[trigger] child_mappings(pt.0, path, j).contains(m) {
+                let j = choose|j: int|
+                    0 <= j < n && #[trigger] child_mappings(pt.0, path, j).contains(m);
+                if j < n - 1 {
+                    assert(a.contains(m));
+                }
+            }
+        };
+    } else {
+        assert forall|m: Mapping|
+            #[trigger] children_mappings_upto(pt.0, path, n).contains(m) <==> exists|j: int|
+                0 <= j < n && #[trigger] child_mappings(pt.0, path, j).contains(m) by {};
+    }
+}
+
+/// A subtree's mappings form a finite set. For a node, it is the disjoint union of
+/// its children's mappings.
+proof fn lemma_view_rec_len<C: PageTableConfig>(pt: PageTableOwner<C>, path: TreePath<NR_ENTRIES>)
+    requires
+        pt_at(pt, path),
+    ensures
+        pt.view_rec(path).finite(),
+        pt.0.value().is_node() && path.len() < C::NR_LEVELS ==> pt.view_rec(path).len()
+            == children_mappings_len_upto(pt.0, path, NR_ENTRIES as int),
+    decreases INC_LEVELS - path.len(),
+{
+    if pt.0.value().is_node() && path.len() < C::NR_LEVELS {
+        assert forall|j: int| 0 <= j < NR_ENTRIES implies #[trigger] child_mappings(
+            pt.0,
+            path,
+            j,
+        ).finite() by {
+            lemma_pt_at_child(pt, path, j);
+            lemma_view_rec_len(PageTableOwner(pt.0.child(j)), path.push_tail(j));
+        };
+        lemma_children_mappings_upto(pt, path, NR_ENTRIES as int);
+        let u = children_mappings_upto(pt.0, path, NR_ENTRIES as int);
+        assert(pt.view_rec(path) =~= u) by {
+            assert forall|m: Mapping| pt.view_rec(path).contains(m) implies u.contains(m) by {
+                let i = pt.view_rec_contains_choose(path, m);
+                assert(child_mappings(pt.0, path, i).contains(m));
+            };
+            assert forall|m: Mapping| u.contains(m) implies pt.view_rec(path).contains(m) by {
+                let j = choose|j: int|
+                    0 <= j < NR_ENTRIES && #[trigger] child_mappings(pt.0, path, j).contains(m);
+                lemma_pt_at_child(pt, path, j);
+                pt.lemma_view_rec_contains_intro(path, m, j);
+            };
+        };
+    }
+}
+
+/// The sum of the children's mapping counts never exceeds the total.
+proof fn lemma_children_mappings_len_upto_mono<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    path: TreePath<NR_ENTRIES>,
+    n: int,
+    total: int,
+)
+    requires
+        0 <= n <= total,
+    ensures
+        children_mappings_len_upto(t, path, n) <= children_mappings_len_upto(t, path, total),
+    decreases total - n,
+{
+    if n < total {
+        lemma_children_mappings_len_upto_mono(t, path, n, total - 1);
+    }
+}
+
+/// The number of mappings in a well-formed subtree fits in a `usize`.
+proof fn lemma_view_rec_len_bound<C: PageTableConfig>(
+    pt: PageTableOwner<C>,
+    path: TreePath<NR_ENTRIES>,
+)
+    requires
+        pt_at(pt, path),
+    ensures
+        pt.view_rec(path).len() < usize::MAX,
+{
+    let s = pt.view_rec(path);
+    pt.lemma_view_rec_mapping_inv(path);
+    assert forall|m1: Mapping, m2: Mapping|
+        #![trigger s.contains(m1), s.contains(m2)]
+        s.contains(m1) && s.contains(m2) && m1 != m2 implies Mapping::disjoint_vaddrs(m1, m2) by {
+        pt.lemma_view_rec_disjoint_vaddrs(path, m1, m2);
+    };
+    vstd::arithmetic::power2::lemma2_to64();
+    assert forall|m: Mapping| #[trigger] s.contains(m) implies 0 <= m.va_range.start
+        && m.va_range.end <= vstd::arithmetic::power2::pow2(64) by {
+        assert(m.inv());
+    };
+    crate::specs::mm::page_table::mapping_set_lemmas::lemma_mapping_set_cardinality_in_range(
+        s,
+        0,
+        vstd::arithmetic::power2::pow2(64) as int,
+    );
+}
+
+/// At a level-1 node every present PTE is a 4K frame, so the number of mappings
+/// equals the number of present PTEs.
+proof fn lemma_leaf_node_len<C: PageTableConfig>(
+    pt: PageTableOwner<C>,
+    path: TreePath<NR_ENTRIES>,
+    n: int,
+)
+    requires
+        pt_at(pt, path),
+        pt.0.value().is_node(),
+        pt.0.value().node().level() == 1,
+        1 < C::NR_LEVELS,
+        0 <= n <= NR_ENTRIES,
+    ensures
+        children_mappings_len_upto(pt.0, path, n) == crate::specs::mm::page_table::node::count_present_upto(
+            pt.0.value().node().ptes(),
+            n,
+        ),
+    decreases n,
+{
+    if n > 0 {
+        lemma_leaf_node_len(pt, path, n - 1);
+        let j = n - 1;
+        let cp = pt.0.value().node().ptes();
+        lemma_pt_at_child(pt, path, j);
+        let child = pt.0.child(j);
+        let c = child.value();
+        // A level-1 node has no node children: its child would be at level 0.
+        assert(!c.is_node());
+        assert(c.match_pte(cp[j], 1));
+        if c.is_frame() {
+            assert(child_mappings(pt.0, path, j).len() == 1);
+        } else {
+            assert(child_mappings(pt.0, path, j) =~= Set::<Mapping>::empty());
+        }
+    }
+}
+
+/// The entry, if it is a page-table node, has its lock cell in `cells`, ready to
+/// be unlocked.
+pub open spec fn node_held<C: PageTableConfig>(cells: Map<usize, PtLockCell>) -> spec_fn(
+    EntryOwner<C>,
+    TreePath<NR_ENTRIES>,
+) -> bool {
+    |e: EntryOwner<C>, p: TreePath<NR_ENTRIES>| e.is_node() ==> node_cell_held(e.node(), cells)
+}
+
+/// The entry, if it is a page-table node, has no lock cell in `cells`.
+pub open spec fn node_released<C: PageTableConfig>(cells: Map<usize, PtLockCell>) -> spec_fn(
+    EntryOwner<C>,
+    TreePath<NR_ENTRIES>,
+) -> bool {
+    |e: EntryOwner<C>, p: TreePath<NR_ENTRIES>|
+        e.is_node() ==> !cells.contains_key(e.node().slot_vaddr())
+}
+
+/// The entry, if it is a page-table node, is unlocked as far as this thread
+/// knows: it has no live guard and its lock cell is not held.
+pub open spec fn node_unlocked_by<C: PageTableConfig>(guards: Guards) -> spec_fn(
+    EntryOwner<C>,
+    TreePath<NR_ENTRIES>,
+) -> bool {
+    |e: EntryOwner<C>, p: TreePath<NR_ENTRIES>|
+        e.is_node() ==> {
+            &&& guards.unlocked(e.node().slot_vaddr())
+            &&& !guards.held.contains_key(e.node().slot_vaddr())
+        }
+}
+
+/// A sub-tree whose cells are all released, and none of whose nodes has a
+/// guard (in `guards0`, with the same guards as `guards`), is unlocked.
+proof fn lemma_subtree_unlocked<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    guards0: Guards,
+    guards: Guards,
+    cells: Map<usize, PtLockCell>,
+)
+    requires
+        t.inv(),
+        t.subtree_satisfies(t.value().path, node_released::<C>(cells)),
+        guards.cells_wf(cells),
+        children_no_guard(t, guards0),
+        guards.guards == guards0.guards,
+        t.value().is_node() ==> guards.unlocked(t.value().node().slot_vaddr()),
+    ensures
+        t.subtree_satisfies(t.value().path, node_unlocked_by::<C>(guards)),
+{
+    let path = t.value().path;
+    let f_rel = node_released::<C>(cells);
+    let f_ng = node_no_guard::<C>(guards0);
+    let f_unl = node_unlocked_by::<C>(guards);
+    assert forall|e: EntryOwner<C>, q: TreePath<NR_ENTRIES>|
+        e.inv() && #[trigger] f_rel(e, q) && f_ng(e, q) implies f_unl(e, q) by {}
+    assert forall|j: int|
+        0 <= j < t.children().len() && #[trigger] t.has_child(j) implies t.child(j).subtree_satisfies(
+        path.push_tail(j),
+        f_unl,
+    ) by {
+        t.lemma_subtree_satisfies_unroll_once(path, f_rel, j);
+        t.child(j).lemma_subtree_satisfies_implies_and(path.push_tail(j), f_rel, f_ng, f_unl);
+    }
+}
+
+/// The sub-tree is sound with respect to `regions`, as far as a sub-tree just
+/// detached from its parent can be: its root's node is, its root's slot records
+/// exactly the root's path, and every child sub-tree is. Unlike
+/// [`PageTableOwner::metaregion_sound`], `replace_child` preserves this for the
+/// entry it detaches.
+pub open spec fn detached_sound<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    regions: MetaRegionOwners,
+) -> bool {
+    &&& t.value().node().metaregion_sound_node(regions)
+    &&& regions.slot_owners[frame_to_index(t.value().meta_slot_paddr()->0)].paths_in_pt
+        == set![t.value().path]
+    &&& forall|j: int|
+        #![trigger t.has_child(j)]
+        0 <= j < NR_ENTRIES && t.has_child(j) ==> t.child(j).subtree_satisfies(
+            t.value().path.push_tail(j),
+            PageTableOwner::<C>::metaregion_sound_pred(regions),
+        )
+}
+
+/// The entry's VA range overlaps `barrier`. An entry's range is the part of the
+/// address space its parent maps through it, as in `CursorOwner::overlaps_barrier`.
+pub open spec fn entry_overlaps<C: PageTableConfig>(barrier: Range<Vaddr>) -> spec_fn(
+    EntryOwner<C>,
+    TreePath<NR_ENTRIES>,
+) -> bool {
+    |e: EntryOwner<C>, q: TreePath<NR_ENTRIES>|
+        (vaddr_of::<C>(q) as int) < barrier.end && barrier.start < vaddr_of::<C>(q) as int
+            + page_size::<C>(e.parent_level) as int
+}
+
+/// If a sub-tree's range lies inside `barrier`, every entry of it overlaps
+/// `barrier`: a child's range lies inside its parent's.
+pub proof fn lemma_subtree_within_barrier<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    path: TreePath<NR_ENTRIES>,
+    barrier: Range<Vaddr>,
+)
+    requires
+        pt_at(PageTableOwner(t), path),
+        barrier.start <= vaddr_of::<C>(path) as int,
+        vaddr_of::<C>(path) as int + page_size::<C>(t.value().parent_level) as int <= barrier.end,
+    ensures
+        t.subtree_satisfies(path, entry_overlaps::<C>(barrier)),
+    decreases INC_LEVELS - t.level(),
+{
+    use crate::specs::mm::page_table::cursor::page_size_lemmas::*;
+    C::lemma_paging_consts_properties();
+    let pl = t.value().parent_level;
+    // The entry's range is not empty.
+    if pl >= 2 {
+        lemma_page_size_next::<C>((pl - 1) as PagingLevel);
+    } else {
+        lemma_page_size_next::<C>(1);
+    }
+    if t.value().is_node() {
+        assert forall|i: int|
+            0 <= i < t.children().len() && #[trigger] t.has_child(i) implies t.child(
+            i,
+        ).subtree_satisfies(path.push_tail(i), entry_overlaps::<C>(barrier)) by {
+            lemma_pt_at_child(PageTableOwner(t), path, i);
+            let lv = (C::NR_LEVELS - path.len()) as PagingLevel;
+            let ps = page_size::<C>(lv) as int;
+            PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, i);
+            lemma_vaddr_of_eq_int::<C>(path);
+            lemma_vaddr_of_eq_int::<C>(path.push_tail(i));
+            lemma_page_size_next::<C>(lv);
+            crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
+            assert(t.child(i).value().parent_level == lv);
+            assert(page_size::<C>(pl) as int == ps * NR_ENTRIES);
+            assert(i * ps + ps == (i + 1) * ps) by {
+                vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(ps, i, 1);
+            }
+            assert((i + 1) * ps <= NR_ENTRIES * ps) by {
+                vstd::arithmetic::mul::lemma_mul_inequality(i + 1, NR_ENTRIES as int, ps);
+            }
+            assert(ps * NR_ENTRIES == NR_ENTRIES * ps) by {
+                vstd::arithmetic::mul::lemma_mul_is_commutative(ps, NR_ENTRIES as int);
+            }
+            lemma_subtree_within_barrier(t.child(i), path.push_tail(i), barrier);
+        }
+    } else if t.level() < INC_LEVELS - 1 {
+        assert forall|i: int| 0 <= i < t.children().len() implies !#[trigger] t.has_child(i) by {
+            PageTableOwner(t).pt_inv_non_node(i);
+        }
+    }
+}
+
+/// A subtree that holds its cells keeps them when only cells below `prefix`
+/// change, if the subtree is not below `prefix`.
+proof fn lemma_subtree_held_agree<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    path: TreePath<NR_ENTRIES>,
+    c0: Map<usize, PtLockCell>,
+    c1: Map<usize, PtLockCell>,
+    regions: MetaRegionOwners,
+    prefix: TreePath<NR_ENTRIES>,
+)
+    requires
+        PageTableOwner(t).pt_inv(),
+        path.inv(),
+        path.len() == t.level(),
+        t.subtree_satisfies(path, node_held::<C>(c0)),
+        t.subtree_satisfies(path, PageTableOwner::<C>::metaregion_sound_pred(regions)),
+        t.subtree_satisfies(path, PageTableOwner::<C>::path_correct_pred()),
+        forall|a: usize| #[trigger]
+            c0.contains_key(a) && !addr_under::<C>(regions, a, prefix) ==> c1.contains_key(a)
+                && c1[a] == c0[a],
+        prefix.len() <= path.len(),
+        !PageTableOwner::<C>::is_prefix_of(prefix, path),
+    ensures
+        t.subtree_satisfies(path, node_held::<C>(c1)),
+    decreases INC_LEVELS - t.level(),
+{
+    let f_held0 = node_held::<C>(c0);
+    let f_sound = PageTableOwner::<C>::metaregion_sound_pred(regions);
+    let f_path = PageTableOwner::<C>::path_correct_pred();
+    let e = t.value();
+    if e.is_node() {
+        // The node's slot records only its own path, which is not below `prefix`.
+        let idx = frame_to_index(e.meta_slot_paddr()->0);
+        assert(regions.slot_owners[idx].paths_in_pt.contains(e.path));
+        assert(!addr_under::<C>(regions, e.node().slot_vaddr(), prefix));
+    }
+    if t.level() < INC_LEVELS - 1 {
+        assert forall|i: int|
+            0 <= i < t.children().len() && #[trigger] t.has_child(i) implies t.child(
+            i,
+        ).subtree_satisfies(path.push_tail(i), node_held::<C>(c1)) by {
+            if e.is_node() {
+                PageTableOwner(t).pt_inv_unroll(i);
+            } else {
+                PageTableOwner(t).pt_inv_non_node(i);
+            }
+            t.lemma_subtree_satisfies_unroll_once(path, f_held0, i);
+            t.lemma_subtree_satisfies_unroll_once(path, f_sound, i);
+            t.lemma_subtree_satisfies_unroll_once(path, f_path, i);
+            path.lemma_push_tail_preserves_inv(i);
+            lemma_not_prefix_push_tail::<C>(prefix, path, i);
+            lemma_subtree_held_agree(t.child(i), path.push_tail(i), c0, c1, regions, prefix);
+        }
+    }
+}
+
+/// A released subtree stays released when cells are removed.
+proof fn lemma_subtree_released_shrink<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    path: TreePath<NR_ENTRIES>,
+    c0: Map<usize, PtLockCell>,
+    c1: Map<usize, PtLockCell>,
+)
+    requires
+        t.inv(),
+        t.subtree_satisfies(path, node_released::<C>(c0)),
+        forall|a: usize| #[trigger] c1.contains_key(a) ==> c0.contains_key(a),
+    ensures
+        t.subtree_satisfies(path, node_released::<C>(c1)),
+{
+    assert forall|e: EntryOwner<C>, p: TreePath<NR_ENTRIES>|
+        e.inv() && #[trigger] node_released::<C>(c0)(e, p) implies node_released::<C>(c1)(e, p) by {}
+    t.lemma_subtree_satisfies_implies(path, node_released::<C>(c0), node_released::<C>(c1));
+}
+
+/// A subtree whose root is not a page-table node has no page-table nodes.
+proof fn lemma_non_node_released<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    path: TreePath<NR_ENTRIES>,
+    cells: Map<usize, PtLockCell>,
+)
+    requires
+        PageTableOwner(t).pt_inv(),
+        !t.value().is_node(),
+    ensures
+        t.subtree_satisfies(path, node_released::<C>(cells)),
+{
+    if t.level() < INC_LEVELS - 1 {
+        assert forall|i: int| 0 <= i < t.children().len() implies !#[trigger] t.has_child(i) by {
+            PageTableOwner(t).pt_inv_non_node(i);
+        }
+    }
+}
+
+// Input should be a locked (flat) tree
+// follow the unlock tree function in flat_tree_atomic_example
+//
+// Unlock in flat tree should also be &mut, currently consumes the tree node
+//
+// Port to LockedTree, follow pattern except unlock_tree corresponds to recursive call to dfs_mark_stray_and_unlock
+// Also node.unlock should be proof mode
+//
+// NodeLock becomes tracked struct;
+// all methods ghost or proof.
+// then the signatures will end up "self" instead of Tracked<> everywhere.
+
+
+
 /// Marks all the nodes in the sub-tree rooted at the node as stray, and
 /// returns the num of pages mapped within the sub-tree.
 ///
@@ -3296,101 +3840,492 @@ unsafe fn dfs_release_lock<'rcu, C: PageTableConfig>(
 /// This function must not be called upon a shared node, e.g., the second-
 /// top level nodes that the kernel space and user space share.
 #[verus_spec(res =>
-    with Tracked(owner): Tracked<&mut CursorOwner<'rcu, C>>,
+    with Tracked(subtree): Tracked<&OwnerSubtree<C>>,
+        Tracked(cells): Tracked<&mut Map<usize, PtLockCell>>,
         Tracked(guards): Tracked<&mut Guards>,
-        Ghost(locked_addr): Ghost<usize>,
-        Ghost(subtree_mappings_count): Ghost<nat>,
-        Ghost(regions): Ghost<MetaRegionOwners>
+        Tracked(regions): Tracked<&mut MetaRegionOwners>,
+        Tracked(obl): Tracked<DropObligation<usize>>,
+        Ghost(subtree_mappings_count): Ghost<nat>
     requires
-        old(owner).inv(),
-        // The locked_addr must be the address that was locked (held in guards)
-        old(guards).lock_held(locked_addr),
-        old(guards).cells_wf(old(owner).cells),
+        // `subtree` is the owner of the sub-tree rooted at `sub_tree`'s node.
+        PageTableOwner(*subtree).inv(),
+        detached_sound(*subtree, *old(regions)),
+        subtree.value().node().relate_guard(sub_tree),
+        // Not a top-level node, whose children may be shared with another page table.
+        subtree.value().node().level() < C::NR_LEVELS,
+        // Every node in the sub-tree is locked by this thread...
+        subtree.subtree_satisfies(subtree.value().path, node_held::<C>(*old(cells))),
+        old(guards).cells_wf(*old(cells)),
+        // ...and every guard but the root's is forgotten. The root's guard has
+        // been redeemed from the `Guards` ledger: `obl` is its drop obligation.
+        children_no_guard(*subtree, *old(guards)),
+        old(guards).unlocked(subtree.value().node().slot_vaddr()),
+        obl.value() == subtree.value().node().slot_vaddr(),
+        subtree_mappings_count == PageTableOwner(*subtree)@.mappings.len(),
+        old(regions).inv(),
     ensures
-        // The cells of the sub-tree's nodes, which are below the entry the
-        // cursor points to, go back to their locks. The cursor keeps the rest.
-        final(guards).cells_wf(final(owner).cells),
-        forall|a: usize| #[trigger] final(owner).cells.contains_key(a)
-            ==> old(owner).cells.contains_key(a) && final(owner).cells[a] == old(owner).cells[a],
-        forall|a: usize| #[trigger] old(owner).cells.contains_key(a) && !addr_under::<C>(
-            regions,
-            a,
-            old(owner).continuations[old(owner).level - 1].path().push_tail(old(owner).index() as int),
-        ) ==> final(owner).cells.contains_key(a) && final(owner).cells[a] == old(owner).cells[a],
-        // The return value equals the number of mappings in the subtree.
-        // This connects the physical DFS frame count to the ghost view_rec mappings count.
+        // The number of frames equals the number of mappings in the subtree.
         res as nat == subtree_mappings_count,
-        final(owner).inv(),
-        final(owner).guard_level == old(owner).guard_level,
-        final(owner).level == old(owner).level,
-        final(owner).va == old(owner).va,
-        final(owner).barrier_va == old(owner).barrier_va,
-        final(owner).prefix == old(owner).prefix,
-        final(owner).popped_too_high == old(owner).popped_too_high,
-        // Preserve the guard for each continuation level
-        final(owner).level <= 4 <= C::NR_LEVELS ==> final(owner).continuations[3].guard == old(owner).continuations[3].guard,
-        final(owner).level <= 3 <= C::NR_LEVELS ==> final(owner).continuations[2].guard == old(owner).continuations[2].guard,
-        final(owner).level <= 2 <= C::NR_LEVELS ==> final(owner).continuations[1].guard == old(owner).continuations[1].guard,
-        final(owner).level == 1 <= C::NR_LEVELS ==> final(owner).continuations[0].guard == old(owner).continuations[0].guard,
-        final(owner).continuations[final(owner).level - 1].children[final(owner).continuations[final(owner).level - 1].idx as int]->0.value().is_absent(),
-        // entry_own at current level is preserved
-        final(owner).continuations[final(owner).level - 1].entry_own == old(owner).continuations[old(owner).level - 1].entry_own,
-        // Children at current level are preserved
-        forall |i: int| 0 <= i < NR_ENTRIES ==>
-            #[trigger]
-            final(owner).continuations[final(owner).level - 1].children[i] == old(owner).continuations[old(owner).level - 1].children[i],
-        // Continuations at higher levels are completely preserved
-        forall |lvl: int| #![trigger final(owner).continuations[lvl]]
-            final(owner).level <= lvl < C::NR_LEVELS ==> final(owner).continuations[lvl] == old(owner).continuations[lvl],
-        // Guards postconditions:
-        // 1. Everything that was unlocked before is still unlocked (no new locks added)
-        forall |addr: usize| old(guards).unlocked(addr) ==> final(guards).unlocked(addr),
-        // 2. The locked address is now unlocked
-        final(guards).unlocked(locked_addr),
-        // 3. Other locked addresses remain locked
-        forall |addr: usize| addr != locked_addr && old(guards).lock_held(addr) ==> final(guards).lock_held(addr),
+        // Every node in the sub-tree is unlocked: its cell went back to its lock.
+        subtree.subtree_satisfies(subtree.value().path, node_released::<C>(*final(cells))),
+        // ...so this thread neither has a guard on nor holds the cell of any of them.
+        subtree.subtree_satisfies(subtree.value().path, node_unlocked_by::<C>(*final(guards))),
+        // Only cells of nodes in the sub-tree are removed.
+        forall|a: usize|
+            #[trigger] final(cells).contains_key(a) ==> old(cells).contains_key(a)
+                && final(cells)[a] == old(cells)[a],
+        forall|a: usize|
+            #[trigger] old(cells).contains_key(a) && !final(cells).contains_key(a) ==> addr_under::<C>(
+                *old(regions),
+                a,
+                subtree.value().path,
+            ),
+        final(guards).cells_wf(*final(cells)),
+        final(guards).guards == old(guards).guards,
+        final(regions).inv(),
+        final(regions).slot_owners == old(regions).slot_owners,
+        final(regions).slots == old(regions).slots,
+        final(regions).parentage == old(regions).parentage,
+    decreases INC_LEVELS - subtree.level(),
 )]
-#[verifier::external_body]
-pub unsafe fn dfs_mark_stray_and_unlock<'a, 'rcu, C: PageTableConfig>(
-    rcu_guard: &dyn InAtomicMode,
-    sub_tree: &PageTableGuard<'a, C>,
+#[verifier::spinoff_prover]
+#[verifier::loop_isolation(false)]
+pub unsafe fn dfs_mark_stray_and_unlock<'rcu, C: PageTableConfig>(
+    rcu_guard: &'rcu dyn InAtomicMode,
+    mut sub_tree: PageTableGuard<'rcu, C>,
 ) -> usize {
-    unimplemented!();
-    /*
-    let mut sub_tree_val = sub_tree.take(Tracked(guard_perm));
-    let stray_mut = sub_tree_val.stray_mut();
-    let tracked node_owner = entry_own.tracked_take_node();
-    let stray = stray_mut.take(Tracked(&mut node_owner.as_node.meta_own.stray));
+    let ghost root = subtree.value();
+    let ghost root_addr = root.node().slot_vaddr();
+    let ghost path = root.path;
+    let ghost regions0 = *regions;
+    let ghost cells0 = *cells;
+    let ghost guards0 = *guards;
+    let ghost f_sound0 = PageTableOwner::<C>::metaregion_sound_pred(regions0);
+    let ghost f_path = PageTableOwner::<C>::path_correct_pred();
+    proof {
+        C::lemma_paging_consts_properties();
+        PageTableOwner::<C>::lemma_pt_inv_implies_path_correct(*subtree, path);
+        assert(pt_at(PageTableOwner(*subtree), path));
+        lemma_pt_at_child(PageTableOwner(*subtree), path, 0);
+        lemma_view_rec_len(PageTableOwner(*subtree), path);
+        lemma_view_rec_len_bound(PageTableOwner(*subtree), path);
+        assert(node_cell_held(root.node(), cells0));
+        // The root's slot records the root's path, so the root is below it.
+        let idx = frame_to_index(root.meta_slot_paddr()->0);
+        assert(regions0.slot_owners[idx].paths_in_pt == set![root.path]);
+        assert(addr_under::<C>(regions0, root_addr, path));
+    }
 
-    stray_mut.put(Tracked(&mut node_owner.as_node.meta_own.stray), true);
+    // Mark the node as stray. The lock is held, so we have exclusive access.
+    proof_decl! {
+        let tracked mut root_cell = cells.tracked_remove(root_addr);
+    }
+    {
+        let tracked node_owner = subtree.tracked_borrow_value().tracked_borrow_node();
+        proof {
+            node_owner.tracked_lemma_holds(&root_cell);
+        }
+        let stray = {
+            #[verus_spec(with
+                Tracked(regions.tracked_borrow_slot_owner(sub_tree.inner.start_paddr_spec()).metadata_perm.tracked_borrow()),
+                Ghost(root_cell.value().meta.stray.id())
+            )]
+            sub_tree.stray_mut()
+        };
+        let _was_stray = stray.replace(
+            Tracked(&mut root_cell.tracked_borrow_mut_value().meta.stray),
+            true,
+        );
+    }
+    let ghost marked_cell = root_cell;
+    proof {
+        let tracked node_owner = subtree.tracked_borrow_value().tracked_borrow_node();
+        assert(node_owner.holds(root_cell));
+        assert(node_owner.count_consistent(root_cell));
+        node_owner.lemma_holds_inv_bundle(root_cell);
+        cells.tracked_insert(root_addr, root_cell);
+    }
+
+    let level = {
+        #[verus_spec(with Tracked(Some(regions.tracked_borrow_slot_owner(sub_tree.inner.start_paddr_spec()).metadata_perm.tracked_borrow())))]
+        sub_tree.level()
+    };
+
+    if level == 1 {
+        let nr_children = {
+            let tracked node_owner = subtree.tracked_borrow_value().tracked_borrow_node();
+            let tracked cell = cells.tracked_borrow(root_addr);
+            #[verus_spec(with Tracked(node_owner), Tracked(cell),
+                Tracked(regions.tracked_borrow_slot_owner(sub_tree.inner.start_paddr_spec()).metadata_perm.tracked_borrow()))]
+            sub_tree.nr_children()
+        };
+        proof {
+            lemma_leaf_node_len(PageTableOwner(*subtree), path, NR_ENTRIES as int);
+            // A level-1 node has no page-table node children.
+            assert forall|j: int|
+                0 <= j < NR_ENTRIES && #[trigger] subtree.has_child(j) implies subtree.child(
+                j,
+            ).subtree_satisfies(path.push_tail(j), node_released::<C>(cells0.remove(root_addr))) by {
+                lemma_pt_at_child(PageTableOwner(*subtree), path, j);
+                lemma_non_node_released(
+                    subtree.child(j),
+                    path.push_tail(j),
+                    cells0.remove(root_addr),
+                );
+            }
+        }
+        // Dropping the guard unlocks the node.
+        proof_decl! {
+            let tracked root_cell = cells.tracked_remove(root_addr);
+        }
+        {
+            let tracked node_owner = subtree.tracked_borrow_value().tracked_borrow_node();
+            #[verus_spec(with Tracked(node_owner), Tracked(root_cell), Tracked(guards), Tracked(obl),
+                Tracked(regions.tracked_borrow_slot_owner(sub_tree.inner.start_paddr_spec()).metadata_perm.tracked_borrow()))]
+            sub_tree.unlock();
+        }
+        proof {
+            assert(cells.dom() =~= guards.held.dom());
+            assert(*cells =~= cells0.remove(root_addr));
+            assert(subtree.subtree_satisfies(path, node_released::<C>(*cells)));
+            lemma_subtree_unlocked(*subtree, guards0, *guards, *cells);
+        }
+        return nr_children as usize;
+    }
 
     proof {
-        entry_own.tracked_put_node(node_owner);
-    }
-
-    if sub_tree_val.level() == 1 {
-        return sub_tree_val.nr_children() as usize;
-    }
-    sub_tree.put(Tracked(guard_perm), sub_tree_val);
-
-    let mut num_frames = 0;
-
-    let end = nr_subpage_per_huge::<C>();
-    for i in 0..end {
-        let child = PageTableGuard::entry(sub_tree, i);
-        match child.to_ref() {
-            ChildRef::PageTable(pt) => {
-                // SAFETY: The caller ensures that the node is locked and the new guard is unique.
-                let locked_pt = unsafe { pt.make_guard_unchecked(rcu_guard) };
-                // SAFETY: The caller ensures that all the nodes in the sub-tree are locked and all
-                // guards are forgotten.
-                num_frames += unsafe { dfs_mark_stray_and_unlock(rcu_guard, locked_pt) };
-            },
-            ChildRef::None | ChildRef::Frame(_, _, _) => {},
+        // Marking the root stray replaced its cell with one of the same identity,
+        // so every node that held its cell still does.
+        assert(marked_cell.lock_const() == cells0[root_addr].lock_const());
+        assert forall|e: EntryOwner<C>, p: TreePath<NR_ENTRIES>|
+            e.inv() && #[trigger] node_held::<C>(cells0)(e, p) implies node_held::<C>(*cells)(
+            e,
+            p,
+        ) by {}
+        assert forall|j: int| 0 <= j < NR_ENTRIES implies #[trigger] subtree.child(
+            j,
+        ).subtree_satisfies(path.push_tail(j), f_sound0) by {
+            lemma_pt_at_child(PageTableOwner(*subtree), path, j);
+        }
+        assert forall|j: int| 0 <= j < NR_ENTRIES implies #[trigger] subtree.child(
+            j,
+        ).subtree_satisfies(path.push_tail(j), node_held::<C>(*cells)) by {
+            lemma_pt_at_child(PageTableOwner(*subtree), path, j);
+            subtree.lemma_subtree_satisfies_unroll_once(path, node_held::<C>(cells0), j);
+            subtree.child(j).lemma_subtree_satisfies_implies(
+                path.push_tail(j),
+                node_held::<C>(cells0),
+                node_held::<C>(*cells),
+            );
         }
     }
+    let mut num_frames: usize = 0;
+    let end = nr_subpage_per_huge::<C>();
+    let mut i: usize = 0;
+    while i < end
+        invariant
+            0 <= i <= end,
+            end == NR_ENTRIES,
+            level == root.node().level(),
+            1 < level < C::NR_LEVELS,
+            root == subtree.value(),
+            root_addr == root.node().slot_vaddr(),
+            path == root.path,
+            pt_at(PageTableOwner(*subtree), path),
+            PageTableOwner(*subtree).inv(),
+            root.node().metaregion_sound_node(*regions),
+            regions0.slot_owners[frame_to_index(root.meta_slot_paddr()->0)].paths_in_pt
+                == set![root.path],
+            forall|j: int|
+                #![trigger subtree.child(j)]
+                0 <= j < NR_ENTRIES ==> subtree.child(j).subtree_satisfies(path.push_tail(j), f_sound0),
+            subtree.subtree_satisfies(path, f_path),
+            f_sound0 == PageTableOwner::<C>::metaregion_sound_pred(regions0),
+            f_path == PageTableOwner::<C>::path_correct_pred(),
+            children_mappings_len_upto(*subtree, path, NR_ENTRIES as int) < usize::MAX,
+            num_frames == children_mappings_len_upto(*subtree, path, i as int),
+            root.node().relate_guard(sub_tree),
+            guards.guards == guards0.guards,
+            guards0 == *old(guards),
+            regions0 == *old(regions),
+            cells0 == *old(cells),
+            regions.inv(),
+            regions.slot_owners == regions0.slot_owners,
+            regions.slots == regions0.slots,
+            regions.parentage == regions0.parentage,
+            guards.cells_wf(*cells),
+            children_no_guard(*subtree, guards0),
+            // The root keeps its (marked) cell.
+            cells.contains_key(root_addr),
+            cells[root_addr] == marked_cell,
+            node_cell_held(root.node(), *cells),
+            // Only cells below the root's children visited so far are removed.
+            forall|a: usize|
+                #[trigger] cells.contains_key(a) && a != root_addr ==> cells0.contains_key(a)
+                    && cells[a] == cells0[a],
+            forall|a: usize|
+                #[trigger] cells0.contains_key(a) && !cells.contains_key(a) ==> addr_under::<C>(
+                    regions0,
+                    a,
+                    path,
+                ),
+            // Children visited so far are unlocked; the rest are still locked.
+            forall|j: int|
+                #![trigger subtree.child(j)]
+                0 <= j < i ==> subtree.child(j).subtree_satisfies(
+                    path.push_tail(j),
+                    node_released::<C>(*cells),
+                ),
+            forall|j: int|
+                #![trigger subtree.child(j)]
+                i <= j < NR_ENTRIES ==> subtree.child(j).subtree_satisfies(
+                    path.push_tail(j),
+                    node_held::<C>(*cells),
+                ),
+        decreases end - i,
+    {
+        let ghost ii = i as int;
+        let ghost regions_i = *regions;
+        let ghost cells_i = *cells;
+        let ghost path_i = path.push_tail(ii);
+        proof {
+            lemma_pt_at_child(PageTableOwner(*subtree), path, ii);
+            PageTableOwner(*subtree).pt_inv_unroll(ii);
+            subtree.lemma_subtree_satisfies_unroll_once(path, f_path, ii);
+            path.lemma_push_tail_preserves_inv(ii);
+            PageTableOwner::<C>::lemma_metaregion_sound_preserved_slot_owners_eq_subtree(
+                subtree.child(ii),
+                path_i,
+                regions0,
+                *regions,
+            );
+        }
+        let ghost child0 = subtree.child(ii);
+        let child = {
+            let tracked parent_owner = subtree.tracked_borrow_value().tracked_borrow_node();
+            let tracked child_owner = subtree.tracked_borrow_child(ii).tracked_borrow_value();
+            let tracked parent_cell = cells.tracked_borrow(root_addr);
+            proof {
+                parent_owner.tracked_lemma_holds(parent_cell);
+            }
+            #[verus_spec(with Tracked(parent_owner), Tracked(child_owner), Tracked(&*regions),
+                Tracked(&parent_cell.tracked_borrow_value().ptes))]
+            sub_tree.entry(i)
+        };
+        let child_ref = {
+            let tracked parent_owner = subtree.tracked_borrow_value().tracked_borrow_node();
+            let tracked child_owner = subtree.tracked_borrow_child(ii).tracked_borrow_value();
+            #[verus_spec(with Tracked(child_owner),
+                Tracked(regions.tracked_borrow_slot_owner(child.node.inner.start_paddr_spec()).metadata_perm.tracked_borrow()),
+                Tracked(&*regions))]
+            child.to_ref()
+        };
+        proof {
+            PageTableOwner::<C>::lemma_metaregion_sound_preserved_slot_owners_eq_subtree(
+                child0,
+                path_i,
+                regions0,
+                *regions,
+            );
+        }
+        match child_ref {
+            ChildRef::PageTable(pt) => {
+                let ghost regions1 = *regions;
+                let ghost guards_i = *guards;
+                proof {
+                    assert(child0.value().is_node());
+                    assert(child0.subtree_satisfies(path_i, node_no_guard::<C>(guards0)));
+                    assert(guards_i.unlocked(child0.value().node().slot_vaddr()));
+                }
+                proof_decl! {
+                    let tracked child_obl: DropObligation<usize>;
+                }
+                // SAFETY: The caller ensures that the node is locked and the new guard is unique.
+                let locked_pt = unsafe {
+                    let tracked child_owner = subtree.tracked_borrow_child(
+                        ii,
+                    ).tracked_borrow_value().tracked_borrow_node();
+                    #[verus_spec(with Tracked(guards))]
+                    pt.make_guard_unchecked(rcu_guard)
+                };
+                let ghost guards1 = *guards;
+                let ghost child_count = child_mappings(*subtree, path, ii).len();
+                proof {
+                    child_obl = locked_pt.tracked_redeem(guards);
+                    assert forall|x: usize| #[trigger]
+                        guards.guards.contains(x) == guards_i.guards.contains(x) by {
+                        if guards_i.lock_held(x) {
+                            assert(guards1.lock_held(x));
+                        } else {
+                            assert(guards_i.unlocked(x));
+                        }
+                    }
+                    assert(guards.guards =~= guards_i.guards);
+                    assert(guards.held == guards_i.held);
+                    // No node below the child has a guard.
+                    assert forall|j: int|
+                        0 <= j < NR_ENTRIES && #[trigger] child0.has_child(j) implies child0.child(
+                            j,
+                        ).subtree_satisfies(child0.value().path.push_tail(j), node_no_guard::<C>(*guards)) by {
+                        child0.lemma_subtree_satisfies_unroll_once(
+                            path_i,
+                            node_no_guard::<C>(guards0),
+                            j,
+                        );
+                        assert(node_no_guard::<C>(*guards) == node_no_guard::<C>(guards0));
+                    }
+                    assert(PageTableOwner(child0).inv());
+                    assert(child0.value().node().level() < root.node().level());
+                    // The child's sub-tree is sound.
+                    assert(child0.value().metaregion_sound(*regions));
+                    assert forall|k: int|
+                        0 <= k < NR_ENTRIES && #[trigger] child0.has_child(k) implies child0.child(
+                            k,
+                        ).subtree_satisfies(
+                            child0.value().path.push_tail(k),
+                            PageTableOwner::<C>::metaregion_sound_pred(*regions),
+                        ) by {
+                        child0.lemma_subtree_satisfies_unroll_once(
+                            path_i,
+                            PageTableOwner::<C>::metaregion_sound_pred(*regions),
+                            k,
+                        );
+                    }
+                    assert(detached_sound(child0, *regions));
+                    assert(child_count == PageTableOwner(child0)@.mappings.len());
+                }
+                // SAFETY: The caller ensures that all the nodes in the sub-tree are locked and all
+                // guards are forgotten.
+                let frames_below = unsafe {
+                    let tracked c = subtree.tracked_borrow_child(ii);
+                    #[verus_spec(with Tracked(c), Tracked(cells), Tracked(guards), Tracked(regions),
+                        Tracked(child_obl), Ghost(child_count))]
+                    dfs_mark_stray_and_unlock(rcu_guard, locked_pt)
+                };
+                proof {
+                    // Every cell removed is below the child, and so below the root.
+                    assert forall|a: usize| #[trigger]
+                        cells0.contains_key(a) && !cells.contains_key(a) implies addr_under::<C>(
+                        regions0,
+                        a,
+                        path,
+                    ) by {
+                        if cells_i.contains_key(a) {
+                            assert(addr_under::<C>(regions1, a, path_i));
+                            assert forall|p: TreePath<NR_ENTRIES>| #[trigger]
+                                regions0.slot_owners[frame_to_index(
+                                    meta_to_frame(a),
+                                )].paths_in_pt.contains(p) implies PageTableOwner::<
+                                C,
+                            >::is_prefix_of(path, p) by {
+                                assert(PageTableOwner::<C>::is_prefix_of(path_i, p));
+                                path.lemma_push_tail_len(ii);
+                                assert forall|k: int| 0 <= k < path.len() implies path[k] == p[k] by {
+                                    path.lemma_push_tail_index(ii);
+                                    assert(path_i[k] == path[k]);
+                                }
+                            }
+                        }
+                    }
+                    // The root keeps its cell: its slot records a path not below the child.
+                    path.lemma_push_tail_len(ii);
+                    let ridx = frame_to_index(root.meta_slot_paddr()->0);
+                    assert(regions0.slot_owners[ridx].paths_in_pt.contains(root.path));
+                    assert(!addr_under::<C>(regions0, root_addr, path_i));
+                    assert(cells.contains_key(root_addr));
+                    // The children not visited yet keep their cells.
+                    assert forall|j: int|
+                        #![trigger subtree.child(j)]
+                        ii < j < NR_ENTRIES implies subtree.child(j).subtree_satisfies(
+                        path.push_tail(j),
+                        node_held::<C>(*cells),
+                    ) by {
+                        lemma_pt_at_child(PageTableOwner(*subtree), path, j);
+                        PageTableOwner(*subtree).pt_inv_unroll(j);
+                        subtree.lemma_subtree_satisfies_unroll_once(path, f_path, j);
+                        path.lemma_push_tail_preserves_inv(j);
+                        path.lemma_push_tail_len(j);
+                        let pj = path.push_tail(j);
+                        assert(!PageTableOwner::<C>::is_prefix_of(path_i, pj)) by {
+                            path.lemma_push_tail_index(ii);
+                            path.lemma_push_tail_index(j);
+                            assert(path_i[path.len() as int] != pj[path.len() as int]);
+                        }
+                        lemma_subtree_held_agree(
+                            subtree.child(j),
+                            pj,
+                            cells_i,
+                            *cells,
+                            regions0,
+                            path_i,
+                        );
+                    }
+                    // The children visited before stay unlocked.
+                    assert forall|j: int|
+                        #![trigger subtree.child(j)]
+                        0 <= j < ii implies subtree.child(j).subtree_satisfies(
+                        path.push_tail(j),
+                        node_released::<C>(*cells),
+                    ) by {
+                        lemma_pt_at_child(PageTableOwner(*subtree), path, j);
+                        lemma_subtree_released_shrink(
+                            subtree.child(j),
+                            path.push_tail(j),
+                            cells_i,
+                            *cells,
+                        );
+                    }
+                    lemma_children_mappings_len_upto_mono(*subtree, path, ii + 1, NR_ENTRIES as int);
+                }
+                num_frames = num_frames + frames_below;
+            },
+            ChildRef::Frame(_, _, _) => {
+                proof {
+                    assert(child0.value().is_frame());
+                    assert(child_mappings(*subtree, path, ii).len() == 1);
+                    lemma_children_mappings_len_upto_mono(*subtree, path, ii + 1, NR_ENTRIES as int);
+                    lemma_non_node_released(child0, path_i, *cells);
+                }
+                num_frames = num_frames + 1;
+            },
+            ChildRef::None => {
+                proof {
+                    assert(child0.value().is_absent());
+                    assert(child_mappings(*subtree, path, ii) =~= Set::<Mapping>::empty());
+                    lemma_non_node_released(child0, path_i, *cells);
+                }
+            },
+        }
+        i = i + 1;
+    }
 
-    num_frames*/
+    // Upstream, `sub_tree` is dropped here, which unlocks it.
+    let ghost cells1 = *cells;
+    proof_decl! {
+        let tracked root_cell = cells.tracked_remove(root_addr);
+    }
+    {
+        let tracked node_owner = subtree.tracked_borrow_value().tracked_borrow_node();
+        proof {
+            node_owner.tracked_lemma_holds(&root_cell);
+        }
+        #[verus_spec(with Tracked(node_owner), Tracked(root_cell), Tracked(guards), Tracked(obl),
+                Tracked(regions.tracked_borrow_slot_owner(sub_tree.inner.start_paddr_spec()).metadata_perm.tracked_borrow()))]
+        sub_tree.unlock();
+    }
+    proof {
+        assert(cells.dom() =~= guards.held.dom());
+        assert forall|j: int|
+            0 <= j < NR_ENTRIES && #[trigger] subtree.has_child(j) implies subtree.child(
+            j,
+        ).subtree_satisfies(path.push_tail(j), node_released::<C>(*cells)) by {
+            lemma_pt_at_child(PageTableOwner(*subtree), path, j);
+            lemma_subtree_released_shrink(subtree.child(j), path.push_tail(j), cells1, *cells);
+        }
+        assert(subtree.subtree_satisfies(path, node_released::<C>(*cells)));
+        lemma_subtree_unlocked(*subtree, guards0, *guards, *cells);
+    }
+    num_frames
 }
 
 /// Spec-level ceiling division: `ceil(x / d)` for non-negative `x` and positive `d`.

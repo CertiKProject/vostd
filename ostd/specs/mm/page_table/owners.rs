@@ -641,6 +641,48 @@ impl<C: PageTableConfig> PageTableOwner<C> {
         }
     }
 
+    /// [`Self::pt_inv`] reads a subtree's root only through its node and path,
+    /// so a root that agrees on those, over the same children, keeps it.
+    /// `replace_child`, for one, clears the detached root's `node_permission`
+    /// and nothing else.
+    pub proof fn lemma_pt_inv_root_value(t0: OwnerSubtree<C>, t1: OwnerSubtree<C>)
+        requires
+            Self(t0).pt_inv(),
+            t1.inv(),
+            t1.level() == t0.level(),
+            t1.children() == t0.children(),
+            t1.value().is_node() == t0.value().is_node(),
+            t1.value().is_node() ==> t1.value().node() == t0.value().node(),
+            t1.value().path == t0.value().path,
+        ensures
+            Self(t1).pt_inv(),
+    {
+        let depth = (INC_LEVELS - t1.level()) as nat;
+        if t0.value().is_node() {
+            // Triggered on `child` too: unfolding `t1`'s invariant mentions
+            // `has_child` only inside `pt_edge_at`.
+            assert forall|i: int|
+                #![trigger t1.has_child(i)]
+                #![trigger t1.child(i)]
+                0 <= i < NR_ENTRIES implies Self::pt_edge_at(t1, i) && PageTableOwner(
+                    t1.child(i),
+                ).pt_inv_at_depth((depth - 1) as nat) by {
+                Self(t0).pt_inv_unroll(i);
+                assert(t0.has_child(i));
+                assert(t1.child(i) == t0.child(i));
+                assert(t0.child(i).level() == t0.level() + 1);
+            }
+        } else {
+            assert forall|i: int|
+                #![trigger t1.has_child(i)]
+                0 <= i < NR_ENTRIES implies !t1.has_child(i) by {
+                Self(t0).pt_inv_non_node(i);
+            }
+        }
+        // Unfold `t1` after establishing the opaque child invariants.
+        reveal(PageTableOwner::pt_inv_at_depth);
+    }
+
     /// PT-specific tree invariant. Wraps `self.0.inv()` (the ghost
     /// tree's structural invariants) and adds path identity, `match_pte`,
     /// `parent_level`, "nodes have all children Some", and "non-nodes

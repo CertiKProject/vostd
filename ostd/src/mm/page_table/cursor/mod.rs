@@ -3735,6 +3735,12 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             allowed_to_panic_if(!C::TOP_LEVEL_CAN_UNMAP && old(self).0.level >= C::NR_LEVELS && old(owner).cur_entry_owner().is_node()),
             old(self).0.invariants(*old(owner), *old(regions), *old(guards)),
             old(owner).in_barrier_va(),
+            // A page-table node is only removed if it lies entirely in the
+            // cursor's range, so the cursor holds its whole sub-tree.
+            old(owner).cur_entry_owner().is_node() ==> {
+                &&& old(owner).barrier_va.start <= old(owner).cur_va_range().start
+                &&& old(owner).cur_va_range().end <= old(owner).barrier_va.end
+            },
             !old(owner).popped_too_high,
             new_owner.inv(),
             !new_owner.value().is_node(),
@@ -4082,10 +4088,9 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                 }
                 // SAFETY: We must have locked this node.
 
-                let tracked mut old_node_owner = {
-                    let tracked old_child_value = old_child_owner.tracked_borrow_mut_value();
-                    old_child_value.tracked_take_node()
-                };
+                // The node's owner stays in the sub-tree, which
+                // `dfs_mark_stray_and_unlock` walks.
+                let ghost old_node = old_child_owner.value().node();
 
                 let borrow_pt = pt.borrow();
 
@@ -4107,24 +4112,168 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                         CursorOwner::node_unlocked(guards0, owner.barrier_va),
                         CursorOwner::node_unlocked_except(
                             *guards,
-                            old_node_owner.slot_vaddr(),
+                            old_node.slot_vaddr(),
                             owner.barrier_va,
                         ),
                     );
                 }
 
                 let ghost guards1 = *guards;
-                let ghost locked_addr = old_node_owner.slot_vaddr();
+                let ghost locked_addr = old_node.slot_vaddr();
                 let ghost owner_before_dfs = *owner;
 
                 // SAFETY:
                 //  - We checked that we are not unmapping shared kernel page table nodes.
                 //  - We must have locked the entire sub-tree since the range is locked.
                 let ghost subtree_count = PageTableOwner::<C>(owner0.cur_subtree())@.mappings.len();
+                proof {
+                    // `replace_child` moves the node's counted token out of the old child's
+                    // value (`from_pte_owner_spec`) and changes nothing else, so the removed
+                    // subtree is the one the continuation held, with that root value.
+                    let child0 = cont0.children[cont0.idx as int]->0;
+                    cont0.lemma_pt_inv_children_unroll(cont0.idx as int);
+                    assert(old_child_pre_replace == child0.value());
+                    assert(old_child_owner.value() == child0.value().from_pte_owner_spec());
+                    assert(old_child_owner.children() == child0.children());
+                    assert(old_child_owner.level() == child0.level());
+                    assert(old_child_owner.value().node() == child0.value().node());
+                    assert(child0.value().inv());
+                    // The edge invariant does not read the root's `node_permission`, so it
+                    // carries over slot by slot.
+                    assert(old_child_owner.inv());
+                    assert(old_child_owner.value().path == child0.value().path);
+                    PageTableOwner::<C>::lemma_pt_inv_root_value(child0, old_child_owner);
+                    assert(PageTableOwner(old_child_owner).inv());
+                    assert(owner.inv());
+
+                    // The removed subtree was sound before `replace_child`.
+                    let f_sound = PageTableOwner::<C>::metaregion_sound_pred(regions0);
+                    let g_sound = PageTableOwner::<C>::metaregion_sound_pred(*regions);
+                    let f_neq_old = |entry: EntryOwner<C>, path: TreePath<NR_ENTRIES>|
+                        entry.meta_slot_paddr_neq(old_child_pre_replace);
+                    let old_path = old_child_owner.value().path;
+                    assert(child0.subtree_satisfies(old_path, f_sound));
+                    assert(old_child_pre_replace.metaregion_sound(regions0));
+
+                    // The root's node part reads only fields `replace_child` preserves,
+                    // and its slot still records only its path.
+                    let idx = old_node.slot_index;
+                    assert(regions.slot_owners[idx].same_permissions(regions0.slot_owners[idx]));
+                    assert(regions.ref_count(idx) == regions0.ref_count(idx));
+                    assert(old_node.metaregion_sound_node(*regions));
+                    assert(regions.slot_owners[frame_to_index(
+                        old_child_owner.value().meta_slot_paddr()->0,
+                    )].paths_in_pt == set![old_path]);
+
+                    // Each child subtree lies in slots other than the root's, so
+                    // `replace_child` preserves its soundness.
+                    assert forall|j: int|
+                        0 <= j < NR_ENTRIES
+                            && #[trigger] old_child_owner.has_child(j) implies old_child_owner.child(
+                        j,
+                    ).subtree_satisfies(old_path.push_tail(j), g_sound) by {
+                        let sub = old_child_owner.child(j);
+                        let path_j = old_path.push_tail(j);
+                        assert(sub == child0.child(j));
+                        child0.lemma_subtree_satisfies_unroll_once(old_path, f_sound, j);
+                        PageTableOwner(child0).pt_inv_unroll(j);
+                        PageTableOwner::<C>::lemma_pt_inv_implies_path_correct(sub, path_j);
+                        PageTableOwner::<C>::lemma_neq_old_from_path_disjoint(
+                            sub,
+                            path_j,
+                            old_child_pre_replace,
+                            regions0,
+                        );
+                        OwnerSubtree::lemma_subtree_satisfies_implies_and(
+                            sub,
+                            path_j,
+                            f_neq_old,
+                            f_sound,
+                            g_sound,
+                        );
+                    };
+                    assert(locking::detached_sound(old_child_owner, *regions));
+
+                    // The removed node lies inside the cursor's range, so every node of
+                    // its sub-tree overlaps the range, and the cursor holds its cell.
+                    let barrier = owner.barrier_va;
+                    let f_unl = CursorOwner::<'rcu, C>::node_unlocked(guards0, barrier);
+                    let f_ov = locking::entry_overlaps::<C>(barrier);
+                    let f_held = locking::node_held::<C>(owner.cells);
+                    owner0.cur_va_in_subtree_range();
+                    owner0.lemma_cur_entry_overlaps_barrier();
+                    owner0.lemma_va_plus_page_size_no_overflow(owner0.level);
+                    assert(child0 == owner0.cur_subtree());
+                    assert(child0.value().parent_level == owner0.level);
+                    assert(vaddr_of::<C>(old_path) == owner0.cur_va_range().start);
+                    assert(owner0.cur_va_range().end as int == owner0.cur_va_range().start as int
+                        + page_size::<C>(owner0.level) as int);
+                    assert(child0.subtree_satisfies(old_path, f_unl));
+                    assert(locking::pt_at(PageTableOwner(child0), old_path));
+                    locking::lemma_subtree_within_barrier(child0, old_path, barrier);
+                    assert forall|e: EntryOwner<C>, q: TreePath<NR_ENTRIES>|
+                        e.inv() && #[trigger] f_unl(e, q) && f_ov(e, q) implies f_held(e, q) by {
+                        if e.is_node() {
+                            e.node().lemma_held_cell(*guards, owner.cells);
+                        }
+                    }
+                    child0.lemma_subtree_satisfies_implies_and(old_path, f_unl, f_ov, f_held);
+                    // The removed sub-tree differs from `child0` only in the root's
+                    // `node_permission`, which `node_held` does not read.
+                    assert forall|j: int|
+                        0 <= j < old_child_owner.children().len()
+                            && #[trigger] old_child_owner.has_child(j) implies old_child_owner.child(
+                        j,
+                    ).subtree_satisfies(old_path.push_tail(j), f_held) by {
+                        assert(child0.has_child(j));
+                        child0.lemma_subtree_satisfies_unroll_once(old_path, f_held, j);
+                    }
+                    assert(old_child_owner.subtree_satisfies(old_path, f_held));
+                }
+                // `dfs_mark_stray_and_unlock` drops the guard, which unlocks the node.
+                proof_decl! {
+                    let tracked root_obl = locked_pt.tracked_redeem(guards);
+                }
+                proof {
+                    // Only the root's guard came and went, so no node below it has one.
+                    assert forall|x: usize| #[trigger]
+                        guards.guards.contains(x) == guards0.guards.contains(x) by {
+                        if x != old_node.slot_vaddr() {
+                            if guards0.lock_held(x) {
+                                assert(guards1.lock_held(x));
+                            } else {
+                                assert(guards0.unlocked(x));
+                            }
+                        }
+                    }
+                    let f_unl = CursorOwner::<'rcu, C>::node_unlocked(guards0, owner.barrier_va);
+                    let f_ng = locking::node_no_guard::<C>(*guards);
+                    assert forall|e: EntryOwner<C>, q: TreePath<NR_ENTRIES>|
+                        e.inv() && #[trigger] f_unl(e, q) implies f_ng(e, q) by {}
+                    let child0 = cont0.children[cont0.idx as int]->0;
+                    let old_path = old_child_owner.value().path;
+                    assert forall|j: int|
+                        0 <= j < NR_ENTRIES && #[trigger] old_child_owner.has_child(j) implies old_child_owner.child(
+                        j,
+                    ).subtree_satisfies(old_path.push_tail(j), f_ng) by {
+                        assert(old_child_owner.child(j) == child0.child(j));
+                        child0.lemma_subtree_satisfies_unroll_once(old_path, f_unl, j);
+                        child0.child(j).lemma_subtree_satisfies_implies(old_path.push_tail(j), f_unl, f_ng);
+                    }
+                    assert(locking::children_no_guard(old_child_owner, *guards));
+                }
                 let num_frames = unsafe {
-                    #[verus_spec(with Tracked(owner), Tracked(guards), Ghost(locked_addr), Ghost(subtree_count), Ghost(*regions))]
-                    locking::dfs_mark_stray_and_unlock(rcu_guard, &locked_pt)
+                    #[verus_spec(with Tracked(&old_child_owner), Tracked(&mut owner.cells), Tracked(guards),
+                        Tracked(regions), Tracked(root_obl), Ghost(subtree_count))]
+                    locking::dfs_mark_stray_and_unlock(rcu_guard, locked_pt)
                 };
+                proof {
+                    // Only the cursor's cells changed, and its invariant does not
+                    // mention them.
+                    assert(owner.inv()) by {
+                        reveal(<CursorOwner as Inv>::inv);
+                    };
+                }
 
                 proof {
                     owner.lemma_inv_continuation(owner.level - 1);
