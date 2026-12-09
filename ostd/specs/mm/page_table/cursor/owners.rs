@@ -312,7 +312,10 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
     }
 
     pub open spec fn pt_inv_children_pred() -> spec_fn(int, Option<OwnerSubtree<C>>) -> bool {
-        |i: int, child: Option<OwnerSubtree<C>>| child is Some ==> PageTableOwner(child->0).pt_inv()
+        |i: int, child: Option<OwnerSubtree<C>>|
+            child is Some ==> PageTableOwner(child->0).pt_inv() && PageTableOwner(
+                child->0,
+            ).pt_complete()
     }
 
     pub open spec fn pt_inv_children(self) -> bool {
@@ -326,6 +329,7 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
             self.children[i] is Some,
         ensures
             PageTableOwner(self.children[i]->0).pt_inv(),
+            PageTableOwner(self.children[i]->0).pt_complete(),
     {
     }
 
@@ -571,6 +575,7 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
             // replace each establish it differently) so it's lifted to a
             // precondition rather than discharged here.
             PageTableOwner(self.children[self.idx as int]->0).pt_inv(),
+            PageTableOwner(self.children[self.idx as int]->0).pt_complete(),
         ensures
             self.inv(),
     {

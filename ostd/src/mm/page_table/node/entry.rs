@@ -799,6 +799,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                 &&& final(owner).value().node().relate_guard(res->0)
                 &&& final(owner).value().node().slot_vaddr() == res->0.inner.slot_vaddr()
                 &&& PageTableOwner(*final(owner)).pt_inv()
+                &&& PageTableOwner(*final(owner)).pt_complete()
                 &&& PageTableOwner(*final(owner)).view_rec(final(owner).value().path)
                     == Set::<int>::range(0, NR_ENTRIES as int).map(|i: int|
                         CursorView::<C>::split_index(
