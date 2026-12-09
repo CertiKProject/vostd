@@ -1071,6 +1071,7 @@ proof fn lemma_subtree_not_under<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
+        PageTableOwner(t).pt_complete(),
         t.value().path == path,
         path.inv(),
         t.subtree_satisfies(path, PageTableOwner::<C>::metaregion_sound_pred(regions)),
@@ -1414,6 +1415,7 @@ proof fn lemma_dfs_held_below_agree<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
+        PageTableOwner(t).pt_complete(),
         path.inv(),
         path.len() == t.level(),
         dfs_held_below(t, c0, node_va, va_start, va_end, depth),
@@ -1623,6 +1625,7 @@ proof fn lemma_held_below_from_unlocked<'rcu, C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
+        PageTableOwner(t).pt_complete(),
         t.value().is_node(),
         t.value().path == path,
         path.inv(),
@@ -1786,6 +1789,7 @@ proof fn lemma_guard_node_vaddr<'rcu, C: PageTableConfig>(owner: CursorOwner<'rc
         Tracked(regions): Tracked<&mut MetaRegionOwners>
     requires
         PageTableOwner(*subtree).pt_inv(),
+        PageTableOwner(*subtree).pt_complete(),
         PageTableOwner(*subtree).metaregion_sound(*old(regions)),
         subtree.value().is_node(),
         subtree.value().path.len() == subtree.level(),
@@ -1875,6 +1879,7 @@ fn dfs_acquire_lock<'rcu, C: PageTableConfig>(
             root == subtree.value(),
             root_addr == root.node().slot_vaddr(),
             PageTableOwner(*subtree).pt_inv(),
+            PageTableOwner(*subtree).pt_complete(),
             PageTableOwner(*subtree).metaregion_sound(*regions),
             subtree.subtree_satisfies(root.path, f_path),
             f_sound == PageTableOwner::<C>::metaregion_sound_pred(regions0),
@@ -2440,6 +2445,7 @@ proof fn lemma_cell_child_key<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
+        PageTableOwner(t).pt_complete(),
         t.value().metaregion_sound(regions),
         t.value().is_node(),
         t.value().node().holds(cell),
@@ -2472,6 +2478,7 @@ proof fn lemma_locked_cells_wf<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
+        PageTableOwner(t).pt_complete(),
         PageTableOwner(t).metaregion_sound(regions),
         t.value().is_node(),
         node_cell_ok(t.value().node(), cells),
@@ -2541,6 +2548,7 @@ proof fn lemma_locked_cells_complete<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
+        PageTableOwner(t).pt_complete(),
         PageTableOwner(t).metaregion_sound(regions),
         t.value().is_node(),
         node_cell_ok(t.value().node(), cells),
@@ -2667,6 +2675,7 @@ proof fn lemma_dfs_locked_flat<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
+        PageTableOwner(t).pt_complete(),
         PageTableOwner(t).metaregion_sound(regions),
         t.value().is_node(),
         dfs_range_ok::<C>(t.value().node().level(), node_va, va_range),
@@ -2758,6 +2767,7 @@ pub open spec fn children_no_guard<C: PageTableConfig>(t: OwnerSubtree<C>, guard
         Tracked(obl): Tracked<DropObligation<usize>>
     requires
         PageTableOwner(*subtree).pt_inv(),
+        PageTableOwner(*subtree).pt_complete(),
         PageTableOwner(*subtree).metaregion_sound(*old(regions)),
         subtree.value().is_node(),
         subtree.value().path.len() == subtree.level(),
@@ -2863,6 +2873,7 @@ unsafe fn dfs_release_lock<'rcu, C: PageTableConfig>(
                 root == subtree.value(),
                 root_addr == root.node().slot_vaddr(),
                 PageTableOwner(*subtree).pt_inv(),
+                PageTableOwner(*subtree).pt_complete(),
                 PageTableOwner(*subtree).metaregion_sound(*regions),
                 subtree.subtree_satisfies(root.path, f_path),
                 f_sound0 == PageTableOwner::<C>::metaregion_sound_pred(regions0),
@@ -3283,6 +3294,7 @@ unsafe fn dfs_release_lock<'rcu, C: PageTableConfig>(
 /// `pt` is a well-formed page-table subtree located at `path`.
 pub open spec fn pt_at<C: PageTableConfig>(pt: PageTableOwner<C>, path: TreePath<NR_ENTRIES>) -> bool {
     &&& pt.pt_inv()
+    &&& pt.pt_complete()
     &&& path.inv()
     &&& path.len() <= C::NR_LEVELS
     &&& path.len() == pt.0.level()
@@ -3728,6 +3740,7 @@ proof fn lemma_subtree_held_agree<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
+        PageTableOwner(t).pt_complete(),
         path.inv(),
         path.len() == t.level(),
         t.subtree_satisfies(path, node_held::<C>(c0)),
@@ -3799,6 +3812,7 @@ proof fn lemma_non_node_released<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
+        PageTableOwner(t).pt_complete(),
         !t.value().is_node(),
     ensures
         t.subtree_satisfies(path, node_released::<C>(cells)),

@@ -316,7 +316,6 @@ impl<C: PageTableConfig> OwnerOf for PageTablePageMeta<C> {
 ///   counts the present PTEs without depending on the `PageTableConfig`.
 /// - `slot_index` identifies the underlying frame's index in the metadata region
 /// - `metadata` and `metadata_id` are identity snapshots, not permissions.
-///   The owning Frame or incoming PTE holds this node's counted token.
 /// - Each node is a page table with a level between 1 and 4 (on x86); `level` tracks
 ///   the level of this node.
 /// - `tree_level` is the level field of the `ghost_tree::TreeNode` that carries this object.
@@ -326,7 +325,8 @@ pub tracked struct NodeOwner<C: PageTableConfig> {
     /// The tree's half of the slot snapshots; the authoritative half
     /// (`PtLockPayload::slot_auth`) is in the node's lock cell.
     pub slot_view: GhostVar<SlotSnapshots>,
-    /// Identity snapshots; the incoming PTE or owning Frame holds the token.
+    /// The value a full metadata permission for this node would have, and
+    /// that permission's location.
     pub ghost metadata: MetadataPerm,
     pub ghost metadata_id: Loc,
     pub ghost tree_level: int,
