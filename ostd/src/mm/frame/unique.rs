@@ -170,6 +170,7 @@ impl<M: AnyFrameMeta + Repr<MetaSlotStorage> + OwnerOf> UniqueFrame<M> {
         requires
             self.wf_with_region(owner, *old(regions)),
             old(regions).slot_owners[self.index()].in_list_perm.value() == 0,
+            old(regions).no_parentage_at(self.index()),
             old(regions).inv(),
             self.inv(),
             owner.inv(),
@@ -382,6 +383,7 @@ impl<M: AnyFrameMeta + Repr<MetaSlotStorage> + OwnerOf + ?Sized> UniqueFrame<M> 
             regions.inv(),
             self.wf_with_region(owner, *old(regions)),
             old(regions).slot_owners[owner.slot_index].in_list_perm.value() == 0,
+            old(regions).no_parentage_at(owner.slot_index),
         ensures
             final(regions).inv(),
     )]
@@ -505,6 +507,7 @@ impl<M: AnyFrameMeta + Repr<MetaSlotStorage> + OwnerOf + ?Sized> UniqueFrame<M> 
             regions.inv(),
             old(self).wf_with_region(owner, *old(regions)),
             old(regions).slot_owners[owner.slot_index].in_list_perm.value() == 0,
+            old(regions).no_parentage_at(owner.slot_index),
         ensures
             final(regions).inv(),
             final(regions).slots == old(regions).slots,

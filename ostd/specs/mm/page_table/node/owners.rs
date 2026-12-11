@@ -26,6 +26,10 @@ use crate::specs::mm::frame::frame_specs::FrameRawPerms;
 
 verus! {
 
+use crate::specs::mm::page_table::arena_tree::PtParentage;
+use vstd_extra::resource::flat_tree::LockedValue;
+use crate::specs::mm::page_table::node::entry_owners::EntryOwner;
+
 // ─── Present-PTE counting ──────────────────────────────────────────────────────
 // The intended meaning of `nr_children`: the number of *present* PTEs in the
 // node's `children_perm` array. `metaregion_sound_node` ties `nr_children` to
@@ -379,12 +383,19 @@ impl<C: PageTableConfig> NodeOwner<C> {
     pub open spec fn holds(self, cell: PtLockCell) -> bool {
         &&& cell.lock_const() == self.meta_value().lock.constant()
         &&& cell.value().meta.inv()
+        // Whoever writes the `stray` cell owes the matching model update
+        // before the bundle can go back into its lock.
+        &&& cell.value().meta.stray.value() == cell.value().stray
         &&& self.meta_value().wf(cell.value().meta)
         &&& cell.value().pte_auth.id() == self.pte_view.id()
         &&& cell.value().pte_auth@ == self.pte_view@
         &&& cell.value().slot_auth.id() == self.slot_view.id()
         &&& cell.value().slot_auth@ == self.slot_view@
         &&& node_tokens_match(cell.value().slot_auth@, cell.value().node_tokens)
+        // The one ticket property that survives a rewiring untouched. The
+        // other two are in `PtBundle::inv_bundle`, owed when the bundle goes
+        // back in its lock; see there for why they cannot live here.
+        &&& crate::specs::mm::page_table::arena_tree::tickets_from(cell)
         &&& frame_perms_match(cell.value().slot_auth@, cell.value().frame_perms)
         &&& self.is_pte_perm(cell.value().ptes)
     }
@@ -448,6 +459,10 @@ impl<C: PageTableConfig> NodeOwner<C> {
             lock_key_wf(self.meta_value(), self.slot_index),
             self.holds(cell),
             self.count_consistent(cell),
+            // The two ticket clauses `holds` cannot carry: see
+            // `PtBundle::inv_bundle`. Whoever rewired a slot owes them back.
+            crate::specs::mm::page_table::arena_tree::tickets_match(cell),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(cell),
         ensures
             cell.inv_bundle(),
     {
@@ -456,20 +471,161 @@ impl<C: PageTableConfig> NodeOwner<C> {
         lemma_count_where_raw::<C::E>(self.pte_view@, self.pte_view@.len() as int);
     }
 
+    /// The ticket in slot `idx` of a held cell names the node that slot's PTE
+    /// points at, under the region's own authority.
+    ///
+    /// Factored out of `Entry::replace` to keep that function inside its
+    /// rlimit. It is what makes retiring a taken ticket the right retirement:
+    /// [`tickets_complete`] says the slot has a ticket at all (it owns the
+    /// child's counted token), [`tickets_match`] says which node it names,
+    /// and [`Self::metaregion_sound_node`] says whose authority answers for
+    /// it.
+    ///
+    /// [`tickets_complete`]: crate::specs::mm::page_table::arena_tree::tickets_complete
+    /// [`tickets_match`]: crate::specs::mm::page_table::arena_tree::tickets_match
+    pub proof fn lemma_slot_ticket_identity(
+        self,
+        cell: PtLockCell,
+        entry_owner: EntryOwner<C>,
+        regions: MetaRegionOwners,
+        idx: int,
+    )
+        requires
+            0 <= idx < NR_ENTRIES,
+            self.inv(),
+            self.holds(cell),
+            self.metaregion_sound_node(regions),
+            lock_key_wf(self.meta_value(), self.slot_index),
+            crate::specs::mm::page_table::arena_tree::tickets_match(cell),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(cell),
+            entry_owner.inv(),
+            entry_owner.is_node(),
+            entry_owner.node_permission is Some,
+            entry_owner.slot_snapshot() == self.slot_view@[idx],
+            entry_owner.match_pte(self.ptes()[idx], entry_owner.parent_level),
+            self.level() == entry_owner.parent_level,
+        ensures
+            cell.has_edge(idx),
+            cell.value().child_key(idx) == Some(entry_owner.meta_slot_paddr()->0),
+            cell.value().parentage_auth == regions.parentage_auth(),
+    {
+        reveal(crate::mm::page_table::PageTablePageMeta::lock_consts_wf);
+        reveal(lock_key_wf);
+        C::E::lemma_page_table_entry_properties();
+        // The slot owns its child's token, so by `tickets_complete` it has a
+        // ticket.
+        assert(cell.value().slot_auth@[idx].node is Some);
+        assert(cell.tickets().contains_key(idx));
+        // A node entry's PTE is present and not a leaf, so `child_key` reads
+        // out its target.
+        assert(self.ptes()[idx] == raw_decode::<C::E>(self.pte_view@[idx]));
+        assert(self.ptes()[idx].is_present());
+        assert(!self.ptes()[idx].is_last(entry_owner.parent_level));
+    }
+
+    /// A slot whose PTE is not a node PTE holds no ticket.
+    ///
+    /// `child_key` reads out `None` for an absent or leaf PTE, and
+    /// [`tickets_match`] admits a ticket only where `child_key` points
+    /// somewhere -- so a frame or absent slot is already ticket-free, which
+    /// is what lets a PTE write on it skip the ticket entirely.
+    ///
+    /// [`tickets_match`]: crate::specs::mm::page_table::arena_tree::tickets_match
+    pub proof fn lemma_non_node_slot_has_no_edge(
+        self,
+        cell: PtLockCell,
+        entry_owner: EntryOwner<C>,
+        idx: int,
+    )
+        requires
+            0 <= idx < NR_ENTRIES,
+            self.inv(),
+            self.holds(cell),
+            self.meta_value().lock_wf(),
+            crate::specs::mm::page_table::arena_tree::tickets_match(cell),
+            entry_owner.inv(),
+            !entry_owner.is_node(),
+            entry_owner.match_pte(self.ptes()[idx], entry_owner.parent_level),
+            self.level() == entry_owner.parent_level,
+        ensures
+            cell.value().child_key(idx) is None,
+            !cell.has_edge(idx),
+    {
+        reveal(crate::mm::page_table::PageTablePageMeta::lock_consts_wf);
+        C::E::lemma_page_table_entry_properties();
+        assert(self.ptes()[idx] == raw_decode::<C::E>(self.pte_view@[idx]));
+    }
+
+    /// The ticket `Child::into_pte` minted for a new child matches the PTE
+    /// that installs it: same target, one flat level down, same authority.
+    ///
+    /// The mirror of [`Self::lemma_slot_ticket_identity`] -- that one is
+    /// about the ticket coming out of a slot, this one about the ticket going
+    /// in -- and factored out for the same reason: to keep the rewiring
+    /// functions inside their rlimits.
+    pub proof fn lemma_new_ticket_matches_pte(
+        self,
+        cell: PtLockCell,
+        new_owner: EntryOwner<C>,
+        regions: MetaRegionOwners,
+        t: PtParentage,
+        pte: C::E,
+    )
+        requires
+            self.inv(),
+            self.holds(cell),
+            self.metaregion_sound_node(regions),
+            lock_key_wf(self.meta_value(), self.slot_index),
+            new_owner.inv(),
+            new_owner.is_node(),
+            self.level() - 1 == new_owner.node().level(),
+            t.auth() == regions.parentage_auth(),
+            t.paddr() == new_owner.meta_slot_paddr()->0,
+            t.level() == (crate::specs::arch::NR_LEVELS - new_owner.node().level()) as nat,
+            pte == C::E::new_pt(meta_to_frame(new_owner.node().slot_vaddr())),
+        ensures
+            pte.is_present(),
+            !pte.is_last(self.level()),
+            self.level() > 1,
+            t.paddr() == pte.paddr(),
+            t.auth() == cell.value().parentage_auth,
+            t.level() == cell.level() + 1,
+    {
+        reveal(crate::mm::page_table::PageTablePageMeta::lock_consts_wf);
+        reveal(lock_key_wf);
+        C::E::lemma_page_table_entry_properties();
+        C::lemma_paging_consts_properties();
+    }
+
     /// Takes the child-node token of slot `idx` out of the node's cell, and records in
     /// both halves of the slot snapshots that the slot holds none.
     pub proof fn tracked_take_slot_node(
         tracked &mut self,
         tracked cell: &mut PtLockCell,
         idx: int,
-    ) -> (tracked res: Option<FracMetadataPerm>)
+    ) -> (tracked res: (Option<FracMetadataPerm>, Option<PtParentage>))
         requires
             old(cell).value().slot_auth.id() == old(self).slot_view.id(),
             node_tokens_match(old(cell).value().slot_auth@, old(cell).value().node_tokens),
             frame_perms_match(old(cell).value().slot_auth@, old(cell).value().frame_perms),
             0 <= idx < old(self).slot_view@.len(),
+            // So the ticket that comes out is known to name the node this
+            // slot points at, and to answer to the right authority, which is
+            // what lets a caller retire it.
+            crate::specs::mm::page_table::arena_tree::tickets_match(*old(cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*old(cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_from(*old(cell)),
         ensures
-            res == old(self).slot_view@[idx].node,
+            res.0 == old(self).slot_view@[idx].node,
+            res.1 == if old(cell).has_edge(idx) {
+                Some(old(cell).tickets()[idx])
+            } else {
+                None
+            },
+            res.1 matches Some(t) ==> Some(t.paddr()) == old(cell).value().child_key(idx),
+            res.1 matches Some(t) ==> t.auth() == old(cell).value().parentage_auth,
+            // Slot `idx` is now ticket-free; everything else still holds.
+            crate::specs::mm::page_table::arena_tree::tickets_wf_except(*final(cell), idx),
             final(self).slot_view@ == old(self).slot_view@.update(
                 idx,
                 SlotSnapshot { node: None, ..old(self).slot_view@[idx] },
@@ -488,8 +644,22 @@ impl<C: PageTableConfig> NodeOwner<C> {
             }),
             final(cell).loc() == old(cell).loc(),
             final(cell).level() == old(cell).level(),
-            final(cell).tickets() == old(cell).tickets(),
+            final(cell).tickets() == old(cell).tickets().remove(idx),
+            !final(cell).has_edge(idx),
+            forall|j: int| j != idx ==> #[trigger] final(cell).edge(j) == old(cell).edge(j),
     {
+        let ghost cell0 = *cell;
+        assert(cell0.has_edge(idx) ==> {
+            &&& cell0.value().child_key(idx) == cell0.edge(idx)
+            &&& cell0.tickets()[idx].auth() == cell0.auth()
+        }) by {
+            if cell0.has_edge(idx) {
+                assert(cell0.tickets().contains_key(idx));
+            }
+        }
+        // The ticket comes out first: `tracked_take_ticket` needs the whole
+        // bundle, which the payload borrow below would hold.
+        let tracked ticket = cell.tracked_take_ticket(idx);
         let tracked payload = cell.tracked_borrow_mut_value();
         payload.slot_auth.agree(&self.slot_view);
         let ghost snaps = payload.slot_auth@;
@@ -500,7 +670,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
         };
         let ghost new_snaps = snaps.update(idx, SlotSnapshot { node: None, ..snaps[idx] });
         payload.slot_auth.update(&mut self.slot_view, new_snaps);
-        res
+        (res, ticket)
     }
 
     /// Puts the child-node token `x` into slot `idx` of the node's cell, which holds
@@ -517,6 +687,9 @@ impl<C: PageTableConfig> NodeOwner<C> {
             frame_perms_match(old(cell).value().slot_auth@, old(cell).value().frame_perms),
             0 <= idx < old(self).slot_view@.len(),
             old(self).slot_view@[idx].node is None,
+            // The token arrives first; slot `idx`'s ticket is installed by
+            // `write_pte`, together with the `child_key` it must agree with.
+            crate::specs::mm::page_table::arena_tree::tickets_wf_except(*old(cell), idx),
         ensures
             final(self).slot_view@ == old(self).slot_view@.update(
                 idx,
@@ -537,6 +710,7 @@ impl<C: PageTableConfig> NodeOwner<C> {
             final(cell).loc() == old(cell).loc(),
             final(cell).level() == old(cell).level(),
             final(cell).tickets() == old(cell).tickets(),
+            crate::specs::mm::page_table::arena_tree::tickets_wf_except(*final(cell), idx),
     {
         let ghost x0 = x;
         let tracked payload = cell.tracked_borrow_mut_value();
@@ -718,6 +892,11 @@ impl<C: PageTableConfig> NodeOwner<C> {
         // existing live node — giving `alloc_if_none`/`split` the parent≠child
         // slot distinctness without a PointsTo-linearity axiom.
         &&& regions.slot_owners[self.slot_index].usage is PageTable
+        // The authority this node's child tickets come from is the region's,
+        // so a ticket taken out of its cell can be retired to `regions` --
+        // and two nodes held together are known to share one authority.
+        &&& self.meta_value().lock.constant().consts.parentage_auth
+            == regions.parentage_auth()
     }
 }
 

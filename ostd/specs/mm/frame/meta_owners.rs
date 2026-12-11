@@ -166,6 +166,11 @@ pub tracked struct PtLockPayload {
     pub ghost child_of: spec_fn(usize, PagingLevel) -> Option<Paddr>,
     /// The permissions for the `nr_children` and `stray` cells.
     pub meta: PageMetaOwner,
+    /// Whether this node has been detached from its page table.
+    ///
+    /// The model half of the `stray` cell, tied to the cell's value by
+    /// [`Self::inv`] exactly as `nr_children` is tied to the PTE count.
+    pub ghost stray: bool,
     /// The authoritative half of the PTE model. The other half
     /// (`NodeOwner::pte_view`) stays with the page table tree.
     pub pte_auth: GhostVarAuth<PteRaws>,
@@ -229,6 +234,7 @@ impl LockedValue<Paddr, PtLockConsts> for PtLockPayload {
         &&& self.meta.inv()
         &&& self.pt_level + level == NR_LEVELS
         &&& self.meta.nr_children.value() == count_where(self.is_present, self.pte_auth@)
+        &&& self.meta.stray.value() == self.stray
         &&& self.ptes.wf()
         &&& self.ptes.is_init_all()
         &&& self.ptes.value() == self.pte_auth@

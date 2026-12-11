@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! This module provides accessors to the page table entries in a node.
 use vstd::prelude::*;
-use vstd_extra::{ghost_tree::*, ownership::*};
+use vstd_extra::{ghost_tree::*, ownership::*, resource::flat_tree::LockedValue};
 
 use crate::specs::{
     arch::*,
@@ -179,6 +179,8 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             regions.slots.contains_key(old(parent_owner).slot_index),
             old(parent_owner).metaregion_sound_node(*regions),
             old(parent_owner).count_consistent(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*old(parent_cell)),
             // `op` must preserve trackedness for every well-formed raw item to
             // preserve frame accounting. For `KernelPtConfig`, this means
             // preserving `AVAIL1`. Every well-formed `UserPtConfig` item is tracked.
@@ -197,6 +199,8 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
         ensures
             (final(parent_owner).metadata == old(parent_owner).metadata && final(parent_owner).metadata_id == old(parent_owner).metadata_id),
             final(parent_owner).holds(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*final(parent_cell)),
             final(owner).inv(),
             final(self).wf(*final(owner)),
             final(self).node_matching(*final(owner), *final(parent_owner), *final(self).node),
@@ -269,10 +273,14 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             old(self).new_owner_compatible(new_child, *old(owner), *old(new_owner), *old(regions)),
             old(parent_owner).metaregion_sound_node(*old(regions)),
             old(parent_owner).count_consistent(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*old(parent_cell)),
         ensures
             old_frame_perm@ == old(owner).slot_snapshot().frame,
             (final(parent_owner).metadata == old(parent_owner).metadata && final(parent_owner).metadata_id == old(parent_owner).metadata_id),
             final(parent_owner).holds(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*final(parent_cell)),
             res matches Child::PageTable(node) ==> {
                 &&& node.tracked_slot_perm@ == final(regions).slots[final(owner).node().slot_index]
                 &&& node.tracked_metadata_perm@ == old(owner).node_permission
@@ -321,7 +329,12 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                     old(regions).slot_owners[idx],
                 ),
             final(regions).slots == old(regions).slots,
-            final(regions).parentage == old(regions).parentage,
+            Self::parentage_replaced(
+                *old(owner),
+                *final(new_owner),
+                *old(regions),
+                *final(regions),
+            ),
             forall|idx: int| #![trigger final(regions).slot_owners[idx].usage]
                 old(regions).contains(idx) ==>
                     final(regions).slot_owners[idx].usage == old(regions).slot_owners[idx].usage,
@@ -361,12 +374,29 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
         #[verus_spec(with Tracked(Some(regions.tracked_borrow_slot_owner(self.node.inner.start_paddr_spec()).metadata_perm.tracked_borrow())))]
         let level = self.node.level();
 
+        let ghost parent_cell0 = *parent_cell;
+        let ghost parent_owner0 = *parent_owner;
         proof_decl! {
-            let tracked old_token = parent_owner.tracked_take_slot_node(parent_cell, self.idx as int);
+            let tracked (old_token, old_ticket) = parent_owner.tracked_take_slot_node(
+                parent_cell,
+                self.idx as int,
+            );
             let tracked old_frame = parent_owner.tracked_take_slot_frame(parent_cell, self.idx as int);
         }
+        proof {
+            // The ticket just taken out is the old child's, so `from_pte` can
+            // retire it.
+            if initial_owner.is_node() {
+                parent_owner0.lemma_slot_ticket_identity(
+                    parent_cell0,
+                    initial_owner,
+                    initial_regions,
+                    self.idx as int,
+                );
+            }
+        }
         let old_child = unsafe {
-            #[verus_spec(with Tracked(regions), Tracked(owner), Tracked(old_token))]
+            #[verus_spec(with Tracked(regions), Tracked(owner), Tracked(old_token), Tracked(old_ticket))]
             Child::from_pte(self.pte, level)
         };
 
@@ -403,11 +433,31 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                 _tmp - 1,
             );
         }
-        #[verus_spec(with Tracked(new_owner) => Tracked(new_token))]
+        proof {
+            // `from_pte` retired the old child's edge. The new child claims
+            // none yet, so its soundness survives that removal and it can be
+            // installed.
+            new_owner.lemma_metaregion_sound_parentage_shrunk(initial_regions, *regions);
+        }
+        #[verus_spec(with Tracked(new_owner), Tracked(regions) => Tracked(new_out))]
         let new_pte = new_child.into_pte();
+        proof_decl! {
+            let tracked (new_token, new_ticket) = new_out;
+        }
         proof {
             parent_owner.tracked_put_slot_node(parent_cell, self.idx as int, new_token);
             parent_owner.tracked_put_slot_frame(parent_cell, self.idx as int, new_frame_perm);
+            // The token is in; the ticket goes in with the PTE below, which is
+            // where `tickets_match` can hold again.
+            if new_ticket is Some {
+                parent_owner.lemma_new_ticket_matches_pte(
+                    *parent_cell,
+                    *new_owner,
+                    *regions,
+                    new_ticket->Some_0,
+                    new_pte,
+                );
+            }
         }
 
         // SAFETY:
@@ -415,7 +465,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
         //  2. The new PTE is a valid child whose level matches the current page table node.
         //  3. The ownership of the child is passed to the page table node.
         unsafe {
-            #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell))]
+            #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell), Tracked(new_ticket))]
             self.node.write_pte(self.idx, new_pte)
         };
 
@@ -474,6 +524,34 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                     }
                 };
             };
+            // With no new node installed, the only edge that moved is the
+            // retired one, so excluding the old entry's slot is enough.
+            if !new_owner.is_node() {
+                assert(Self::metaregion_sound_neq_old_preserved(
+                    initial_owner,
+                    initial_regions,
+                    *regions,
+                )) by {
+                    let f = |entry: EntryOwner<C>, path: TreePath<NR_ENTRIES>|
+                        entry.meta_slot_paddr_neq(initial_owner) && entry.metaregion_sound(
+                            initial_regions,
+                        );
+                    let g = |entry: EntryOwner<C>, path: TreePath<NR_ENTRIES>|
+                        entry.metaregion_sound(*regions);
+                    assert forall|entry: EntryOwner<C>, path: TreePath<NR_ENTRIES>|
+                        entry.inv() && f(entry, path) implies #[trigger] g(entry, path) by {
+                        if entry.is_frame() {
+                            let paddr = entry.frame().mapped_pa;
+                            C::lemma_perm_well_formed_with_region_preserved(
+                                paddr,
+                                Tracked(entry.frame_permission()),
+                                initial_regions,
+                                *regions,
+                            );
+                        }
+                    };
+                };
+            }
             crate::specs::mm::page_table::node::owners::lemma_count_present_upto_update(
                 cp0,
                 NR_ENTRIES as int,
@@ -519,11 +597,20 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             old(owner).level() + old(parent_owner).level() == C::NR_LEVELS + 1,
             old(parent_owner).metaregion_sound_node(*old(regions)),
             old(parent_owner).count_consistent(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*old(parent_cell)),
         ensures
             (final(parent_owner).metadata == old(parent_owner).metadata && final(parent_owner).metadata_id == old(parent_owner).metadata_id),
             final(parent_owner).holds(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*final(parent_cell)),
             final(regions).slots == old(regions).slots,
-            final(regions).parentage == old(regions).parentage,
+            Entry::<C>::parentage_replaced(
+                old(owner).value(),
+                final(owner).value(),
+                *old(regions),
+                *final(regions),
+            ),
             final(self).invariants(final(owner).value(), *final(regions)),
             final(self).parent_perms_preserved(*old(parent_owner), *final(parent_owner)),
             final(self).idx == old(self).idx,
@@ -542,9 +629,13 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                 &&& final(owner).value().node().relate_guard(res->0)
                 &&& final(owner).value().path == old(owner).value().path
                 &&& final(owner).value().metaregion_sound(*final(regions))
+                // The slot claim describes everything but the minted edge,
+                // which `parentage_replaced` above accounts for.
                 &&& MetaSlot::claim_unused_slot_region_spec(
                     final(owner).value().meta_slot_paddr()->0,
-                    false, *old(regions), *final(regions))
+                    false,
+                    MetaRegionOwners { parentage: final(regions).parentage, ..*old(regions) },
+                    *final(regions))
                 &&& forall|b: Range<Vaddr>| #[trigger] OwnerSubtree::implies(
                     CursorOwner::<'rcu, C>::node_unlocked(*old(guards), b),
                     CursorOwner::<'rcu, C>::node_unlocked_except(*final(guards), final(owner).value().node().slot_vaddr(), b))
@@ -634,13 +725,30 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             let paddr = new_page.start_paddr();
 
             proof_decl! {
-                let tracked new_token: Option<crate::specs::mm::frame::meta_owners::FracMetadataPerm>;
+                let tracked new_out: (
+                    Option<crate::specs::mm::frame::meta_owners::FracMetadataPerm>,
+                    Option<crate::specs::mm::page_table::arena_tree::PtParentage>,
+                );
+            }
+            proof {
+                // Give the fresh node its place before installing it: minting
+                // its edge needs the slot to be referenced, and the path is
+                // what references it.
+                let tracked new_node_value = new_node_owner.tracked_borrow_mut_value();
+                new_node_value.parent_level = level as PagingLevel;
+                new_node_value.path = old_path;
+                let new_paddr = new_node_value.meta_slot_paddr().unwrap();
+                let tracked new_meta_slot = regions.tracked_borrow_mut_slot_owner(new_paddr);
+                new_meta_slot.paths_in_pt = set![old_path];
             }
             let new_pte = {
                 let tracked new_node_value = new_node_owner.tracked_borrow_mut_value();
-                #[verus_spec(with Tracked(new_node_value) => Tracked(new_token))]
+                #[verus_spec(with Tracked(new_node_value), Tracked(regions) => Tracked(new_out))]
                 Child::PageTable(new_page).into_pte()
             };
+            proof_decl! {
+                let tracked (new_token, new_ticket) = new_out;
+            }
             proof {
                 parent_owner.tracked_put_slot_node(parent_cell, self.idx as int, new_token);
             }
@@ -665,8 +773,19 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             //  1. The index is within the bounds.
             //  2. The new PTE is a child in `C` and at the correct paging level.
             //  3. The ownership of the child is passed to the page table node.
+            proof {
+                if new_ticket is Some {
+                    parent_owner.lemma_new_ticket_matches_pte(
+                        *parent_cell,
+                        new_node_owner.value(),
+                        *regions,
+                        new_ticket->Some_0,
+                        self.pte,
+                    );
+                }
+            }
             unsafe {
-                #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell))]
+                #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell), Tracked(new_ticket))]
                 self.node.write_pte(self.idx, self.pte)
             };
 
@@ -684,17 +803,11 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             );
 
             proof {
-                let tracked new_node_value = new_node_owner.tracked_borrow_mut_value();
-                new_node_value.parent_level = level as PagingLevel;
-                new_node_value.path = old_path;
                 *owner = new_node_owner;
                 crate::specs::mm::page_table::tracked_rebase_freshly_allocated_children(
                     owner,
                     old_path,
                 );
-                let new_paddr = owner.value().meta_slot_paddr().unwrap();
-                let tracked new_meta_slot = regions.tracked_borrow_mut_slot_owner(new_paddr);
-                new_meta_slot.paths_in_pt = set![owner.value().path];
 
                 crate::specs::mm::page_table::node::owners::lemma_count_present_upto_update(
                     cp0,
@@ -787,10 +900,14 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             old(self).node_matching(old(owner).value(), *old(parent_owner), *old(self).node),
             old(parent_owner).metaregion_sound_node(*old(regions)),
             old(parent_owner).count_consistent(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*old(parent_cell)),
             old(owner).value().is_frame() && old(parent_owner).level() > 1 ==>
                 old(owner).value().metaregion_sound(*old(regions)),
         ensures
             final(parent_owner).holds(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*final(parent_cell)),
             old(owner).value().is_frame() && old(parent_owner).level() > 1 ==> {
                 &&& res is Some
                 &&& final(owner).value().is_node()
@@ -852,7 +969,12 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             final(parent_owner).metadata == old(parent_owner).metadata,
             final(parent_owner).metadata_id == old(parent_owner).metadata_id,
             final(regions).slots == old(regions).slots,
-            final(regions).parentage == old(regions).parentage,
+            Entry::<C>::parentage_replaced(
+                old(owner).value(),
+                final(owner).value(),
+                *old(regions),
+                *final(regions),
+            ),
             final(self).node.inner.slot_vaddr() == old(self).node.inner.slot_vaddr(),
             // The new node's lock cell, now held.
             res is Some <==> new_cell@ is Some,
@@ -868,10 +990,14 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             forall |i: usize| old(guards).lock_held(i) ==> final(guards).lock_held(i),
             forall |i: usize| old(guards).unlocked(i)
                 && i != final(owner).value().node().slot_vaddr() ==> final(guards).unlocked(i),
+            // The slot claim describes everything but the minted edge, which
+            // `parentage_replaced` above accounts for.
             old(owner).value().is_frame() && old(parent_owner).level() > 1 ==>
                 MetaSlot::claim_unused_slot_region_spec(
                     final(owner).value().meta_slot_paddr()->0,
-                    false, *old(regions), *final(regions)),
+                    false,
+                    MetaRegionOwners { parentage: final(regions).parentage, ..*old(regions) },
+                    *final(regions)),
             // Parent's other PTEs are preserved: only the entry at self.idx
             // is overwritten (with the new PT pointer). Lets callers re-derive
             // `inv_children_rel` for the unchanged children when restoring the
@@ -1042,6 +1168,10 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                     new_owner.value().is_node(),
                     new_owner.value().node().holds(lock_cell),
                     new_owner.value().node().count_consistent(lock_cell),
+                    // Each `replace_absent_with_frame` gives these back, and
+                    // the next one needs them.
+                    crate::specs::mm::page_table::arena_tree::tickets_match(lock_cell),
+                    crate::specs::mm::page_table::arena_tree::tickets_complete(lock_cell),
                     lock_cell.lock_const() == k1,
                     guards.held == held1,
                     held1 == old(guards).held.insert(new_owner_meta_addr, k1),
@@ -1247,15 +1377,42 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                 } by {};
             }
             proof_decl! {
-                let tracked new_token: Option<crate::specs::mm::frame::meta_owners::FracMetadataPerm>;
+                let tracked new_out: (
+                    Option<crate::specs::mm::frame::meta_owners::FracMetadataPerm>,
+                    Option<crate::specs::mm::page_table::arena_tree::PtParentage>,
+                );
+            }
+            let ghost regions_before_reference = *regions;
+            proof {
+                // Reference the fresh node before minting its edge.
+                let new_paddr = new_owner.value().meta_slot_paddr().unwrap();
+                let tracked new_slot = regions.tracked_borrow_mut_slot_owner(new_paddr);
+                new_slot.paths_in_pt = set![new_owner.value().path];
             }
             self.pte = {
                 let tracked new_owner_value = new_owner.tracked_borrow_mut_value();
-                #[verus_spec(with Tracked(new_owner_value) => Tracked(new_token))]
+                #[verus_spec(with Tracked(new_owner_value), Tracked(regions) => Tracked(new_out))]
                 Child::PageTable(new_page).into_pte()
             };
+            proof_decl! {
+                let tracked (new_token, new_ticket) = new_out;
+            }
             proof {
                 parent_owner.tracked_put_slot_node(parent_cell, self.idx as int, new_token);
+            }
+            proof {
+                // The children are frames in other slots, so neither
+                // referencing the new node nor minting its edge touches their
+                // soundness.
+                assert forall|j: int| 0 <= j < NR_ENTRIES implies #[trigger] initialized_owner.child(
+                    j,
+                ).value().metaregion_sound(*regions) by {
+                    initialized_owner.child(j).value().lemma_metaregion_sound_one_slot_changed(
+                        regions_before_reference,
+                        *regions,
+                        frame_to_index(new_owner.value().meta_slot_paddr()->0),
+                    );
+                };
             }
 
             proof {
@@ -1270,8 +1427,19 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             //  1. The index is within the bounds.
             //  2. The new PTE is a child in `C` and at the correct paging level.
             //  3. The ownership of the child is passed to the page table node.
+            proof {
+                if new_ticket is Some {
+                    parent_owner.lemma_new_ticket_matches_pte(
+                        *parent_cell,
+                        new_owner.value(),
+                        *regions,
+                        new_ticket->Some_0,
+                        self.pte,
+                    );
+                }
+            }
             unsafe {
-                #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell))]
+                #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell), Tracked(new_ticket))]
                 self.node.write_pte(self.idx, self.pte)
             };
 
@@ -1283,10 +1451,6 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                     self.idx as int,
                     self.pte,
                 );
-                let tracked new_slot = regions.tracked_borrow_mut_slot_owner(
-                    owner.value().meta_slot_paddr().unwrap(),
-                );
-                new_slot.paths_in_pt = set![owner.value().path];
                 assert forall|j: int| 0 <= j < NR_ENTRIES implies #[trigger] owner.child(
                     j,
                 ).value().metaregion_sound(*regions) by {
@@ -1430,6 +1594,8 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             old(parent_owner).level() == old(owner).parent_level,
             old(parent_owner).metaregion_sound_node(*regions),
             old(parent_owner).count_consistent(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*old(parent_cell)),
             idx < NR_ENTRIES,
             op.requires((old(owner).frame().prop,)),
             regions.inv(),
@@ -1450,6 +1616,8 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             final(parent_owner).slot_view == old(parent_owner).slot_view,
             (final(parent_owner).metadata == old(parent_owner).metadata && final(parent_owner).metadata_id == old(parent_owner).metadata_id),
             final(parent_owner).holds(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*final(parent_cell)),
             final(owner).inv(),
             final(owner).is_frame(),
             final(owner).match_pte(res, final(parent_owner).level()),
@@ -1492,6 +1660,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         op: impl FnOnce(PageProperty) -> PageProperty,
     ) -> C::E {
         let ghost cp_old = parent_owner.ptes();
+        let ghost parent_cell0 = *parent_cell;
         let mut pte = unsafe {
             #[verus_spec(with Tracked(&*parent_owner), Tracked(regions), Tracked(&parent_cell.tracked_borrow_value().ptes))]
             self.read_pte(idx)
@@ -1515,8 +1684,16 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         assume(pte.set_prop_req(new_prop));
         pte.set_prop(new_prop);
 
+        proof {
+            // Nothing since entry has touched a ticket or which slots own a
+            // child token, so both assembled clauses still hold...
+            crate::specs::mm::page_table::arena_tree::lemma_tickets_wf_preserved(parent_cell0, *parent_cell);
+            // ...and a frame slot holds no ticket, so this write installs
+            // none and leaves `tickets_match` vacuous here.
+            parent_owner.lemma_non_node_slot_has_no_edge(*parent_cell, *owner, idx as int);
+        }
         unsafe {
-            #[verus_spec(with Tracked(parent_owner), Tracked(regions), Tracked(parent_cell))]
+            #[verus_spec(with Tracked(parent_owner), Tracked(regions), Tracked(parent_cell), Tracked(None))]
             self.write_pte(idx, pte)
         };
 
@@ -1568,10 +1745,14 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             },
             old(parent_owner).metaregion_sound_node(*old(regions)),
             old(parent_owner).count_consistent(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*old(parent_cell)),
         ensures
             old_frame_perm@ == old(owner).slot_snapshot().frame,
             (final(parent_owner).metadata == old(parent_owner).metadata && final(parent_owner).metadata_id == old(parent_owner).metadata_id),
             final(parent_owner).holds(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*final(parent_cell)),
             res matches Child::PageTable(node) ==> {
                 &&& node.tracked_slot_perm@ == final(regions).slots[final(owner).node().slot_index]
                 &&& node.tracked_metadata_perm@ == old(owner).node_permission
@@ -1634,7 +1815,12 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
                     old(regions).slot_owners[slot],
                 ),
             final(regions).slots == old(regions).slots,
-            final(regions).parentage == old(regions).parentage,
+            Entry::<C>::parentage_replaced(
+                *old(owner),
+                *final(new_owner),
+                *old(regions),
+                *final(regions),
+            ),
             forall|slot: int| #![trigger final(regions).slot_owners[slot].usage]
                 old(regions).contains(slot) ==>
                     final(regions).slot_owners[slot].usage == old(regions).slot_owners[slot].usage,
@@ -1674,12 +1860,29 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         #[verus_spec(with Tracked(Some(regions.tracked_borrow_slot_owner(self.inner.start_paddr_spec()).metadata_perm.tracked_borrow())))]
         let level = self.level();
 
+        let ghost parent_cell0 = *parent_cell;
+        let ghost parent_owner0 = *parent_owner;
         proof_decl! {
-            let tracked old_token = parent_owner.tracked_take_slot_node(parent_cell, idx as int);
+            let tracked (old_token, old_ticket) = parent_owner.tracked_take_slot_node(
+                parent_cell,
+                idx as int,
+            );
             let tracked old_frame = parent_owner.tracked_take_slot_frame(parent_cell, idx as int);
         }
+        proof {
+            // The ticket just taken out is the old child's, so `from_pte` can
+            // retire it.
+            if initial_owner.is_node() {
+                parent_owner0.lemma_slot_ticket_identity(
+                    parent_cell0,
+                    initial_owner,
+                    initial_regions,
+                    idx as int,
+                );
+            }
+        }
         let old_child = unsafe {
-            #[verus_spec(with Tracked(regions), Tracked(owner), Tracked(old_token))]
+            #[verus_spec(with Tracked(regions), Tracked(owner), Tracked(old_token), Tracked(old_ticket))]
             Child::from_pte(pte, level)
         };
 
@@ -1719,15 +1922,33 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
                 _tmp - 1,
             );
         }
-        #[verus_spec(with Tracked(new_owner) => Tracked(new_token))]
+        proof {
+            // `from_pte` retired the old child's edge. The new child claims
+            // none yet, so its soundness survives that removal.
+            new_owner.lemma_metaregion_sound_parentage_shrunk(initial_regions, *regions);
+        }
+        #[verus_spec(with Tracked(new_owner), Tracked(regions) => Tracked(new_out))]
         let new_pte = new_child.into_pte();
+        proof_decl! {
+            let tracked (new_token, new_ticket) = new_out;
+        }
         proof {
             parent_owner.tracked_put_slot_node(parent_cell, idx as int, new_token);
             parent_owner.tracked_put_slot_frame(parent_cell, idx as int, new_frame_perm);
+            // The token is in; the ticket goes in with the PTE below.
+            if new_ticket is Some {
+                parent_owner.lemma_new_ticket_matches_pte(
+                    *parent_cell,
+                    *new_owner,
+                    *regions,
+                    new_ticket->Some_0,
+                    new_pte,
+                );
+            }
         }
 
         unsafe {
-            #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell))]
+            #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell), Tracked(new_ticket))]
             self.write_pte(idx, new_pte)
         };
 
@@ -1779,6 +2000,34 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
                     }
                 };
             };
+            // With no new node installed, the only edge that moved is the
+            // retired one, so excluding the old entry's slot is enough.
+            if !new_owner.is_node() {
+                assert(Entry::<C>::metaregion_sound_neq_old_preserved(
+                    initial_owner,
+                    initial_regions,
+                    *regions,
+                )) by {
+                    let f = |entry: EntryOwner<C>, path: TreePath<NR_ENTRIES>|
+                        entry.meta_slot_paddr_neq(initial_owner) && entry.metaregion_sound(
+                            initial_regions,
+                        );
+                    let g = |entry: EntryOwner<C>, path: TreePath<NR_ENTRIES>|
+                        entry.metaregion_sound(*regions);
+                    assert forall|entry: EntryOwner<C>, path: TreePath<NR_ENTRIES>|
+                        entry.inv() && f(entry, path) implies #[trigger] g(entry, path) by {
+                        if entry.is_frame() {
+                            let paddr = entry.frame().mapped_pa;
+                            C::lemma_perm_well_formed_with_region_preserved(
+                                paddr,
+                                Tracked(entry.frame_permission()),
+                                initial_regions,
+                                *regions,
+                            );
+                        }
+                    };
+                };
+            }
         }
 
         proof_with!(|= Tracked(old_frame));
@@ -1807,6 +2056,8 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             old(owner).level() + old(parent_owner).level() == C::NR_LEVELS + 1,
             old(parent_owner).metaregion_sound_node(*old(regions)),
             old(parent_owner).count_consistent(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*old(parent_cell)),
             idx < NR_ENTRIES,
             old(owner).value().match_pte(
                 old(parent_owner).ptes()[idx as int],
@@ -1818,8 +2069,15 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         ensures
             (final(parent_owner).metadata == old(parent_owner).metadata && final(parent_owner).metadata_id == old(parent_owner).metadata_id),
             final(parent_owner).holds(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*final(parent_cell)),
             final(regions).slots == old(regions).slots,
-            final(regions).parentage == old(regions).parentage,
+            Entry::<C>::parentage_replaced(
+                old(owner).value(),
+                final(owner).value(),
+                *old(regions),
+                *final(regions),
+            ),
             final(owner).inv(),
             final(owner).value().is_node(),
             final(owner).value().node_permission is Some,
@@ -1907,6 +2165,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         idx: usize,
         guard: &'rcu dyn InAtomicMode,
     ) -> PageTableGuard<'rcu, C> {
+        let ghost parent_cell0 = *parent_cell;
         #[verus_spec(with Tracked(Some(regions.tracked_borrow_slot_owner(self.inner.start_paddr_spec()).metadata_perm.tracked_borrow())))]
         let level = self.level();
 
@@ -1948,13 +2207,29 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         let paddr = new_page.start_paddr();
 
         proof_decl! {
-            let tracked new_token: Option<crate::specs::mm::frame::meta_owners::FracMetadataPerm>;
+            let tracked new_out: (
+                Option<crate::specs::mm::frame::meta_owners::FracMetadataPerm>,
+                Option<crate::specs::mm::page_table::arena_tree::PtParentage>,
+            );
+        }
+        proof {
+            // Give the fresh node its place before installing it: minting its
+            // edge needs the slot to be referenced.
+            let tracked new_node_value = new_node_owner.tracked_borrow_mut_value();
+            new_node_value.parent_level = level as PagingLevel;
+            new_node_value.path = old_path;
+            let new_paddr = new_node_value.meta_slot_paddr().unwrap();
+            let tracked new_meta_slot = regions.tracked_borrow_mut_slot_owner(new_paddr);
+            new_meta_slot.paths_in_pt = set![old_path];
         }
         let new_pte = {
             let tracked new_node_value = new_node_owner.tracked_borrow_mut_value();
-            #[verus_spec(with Tracked(new_node_value) => Tracked(new_token))]
+            #[verus_spec(with Tracked(new_node_value), Tracked(regions) => Tracked(new_out))]
             Child::PageTable(new_page).into_pte()
         };
+        proof_decl! {
+            let tracked (new_token, new_ticket) = new_out;
+        }
         proof {
             parent_owner.tracked_put_slot_node(parent_cell, idx as int, new_token);
         }
@@ -1973,8 +2248,19 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             #[verus_spec(with Tracked(new_node_value.tracked_borrow_node()), Tracked(guards), Tracked(regions.tracked_borrow_slot_owner(paddr).metadata_perm.tracked_borrow()) => Tracked(lock_cell))]
             pt_ref.lock(guard)
         };
+        proof {
+            if new_ticket is Some {
+                parent_owner.lemma_new_ticket_matches_pte(
+                    *parent_cell,
+                    new_node_owner.value(),
+                    *regions,
+                    new_ticket->Some_0,
+                    new_pte,
+                );
+            }
+        }
         unsafe {
-            #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell))]
+            #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell), Tracked(new_ticket))]
             self.write_pte(idx, new_pte)
         };
 
@@ -1998,20 +2284,11 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
                 idx as int,
                 new_pte,
             );
-            {
-                let tracked new_node_value = new_node_owner.tracked_borrow_mut_value();
-                new_node_value.parent_level = level as PagingLevel;
-                new_node_value.path = old_path;
-            }
             *owner = new_node_owner;
             crate::specs::mm::page_table::tracked_rebase_freshly_allocated_children(
                 owner,
                 old_path,
             );
-
-            let new_paddr = owner.value().meta_slot_paddr().unwrap();
-            let tracked new_meta_slot = regions.tracked_borrow_mut_slot_owner(new_paddr);
-            new_meta_slot.paths_in_pt = set![owner.value().path];
 
             let ghost new_node_addr = owner.value().node().slot_vaddr();
             let f_ms = PageTableOwner::<C>::metaregion_sound_pred(*regions);
@@ -2078,6 +2355,8 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             old(regions).slots.contains_key(old(parent_owner).slot_index),
             old(parent_owner).metaregion_sound_node(*old(regions)),
             old(parent_owner).count_consistent(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*old(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*old(parent_cell)),
             Child::<C>::Frame(paddr, level, prop).invariants(*old(new_owner), *old(regions)),
             old(owner).path == old(new_owner).path,
             old(owner).parent_level == old(new_owner).parent_level,
@@ -2085,6 +2364,8 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             final(parent_owner).slot_view == old(parent_owner).slot_view,
             (final(parent_owner).metadata == old(parent_owner).metadata && final(parent_owner).metadata_id == old(parent_owner).metadata_id),
             final(parent_owner).holds(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_match(*final(parent_cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*final(parent_cell)),
             final(new_owner).inv(),
             final(parent_owner).inv(),
             *final(owner) == old(owner).from_pte_owner_spec(),
@@ -2115,6 +2396,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         prop: PageProperty,
     ) {
         let ghost cp0 = parent_owner.ptes();
+        let ghost parent_cell0 = *parent_cell;
         #[verus_spec(with
             Tracked(regions.tracked_borrow_slot_owner(self.inner.start_paddr_spec()).metadata_perm.tracked_borrow()),
             Ghost(parent_cell.value().meta.nr_children.id())
@@ -2131,11 +2413,17 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             old_nr_children + 1,
         );
 
-        #[verus_spec(with Tracked(new_owner) => Tracked(new_token))]
+        #[verus_spec(with Tracked(new_owner), Tracked(regions) => Tracked(new_out))]
         let new_pte = Child::<C>::Frame(paddr, level, prop).into_pte();
 
+        proof {
+            crate::specs::mm::page_table::arena_tree::lemma_tickets_wf_preserved(parent_cell0, *parent_cell);
+            // An absent slot holds no ticket either.
+            parent_owner.lemma_non_node_slot_has_no_edge(*parent_cell, *owner, idx as int);
+        }
         unsafe {
-            #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell))]
+            // A frame child has no edge, so there is no ticket to install.
+            #[verus_spec(with Tracked(parent_owner), Tracked(&*regions), Tracked(parent_cell), Tracked(None))]
             self.write_pte(idx, new_pte)
         };
 

@@ -41,6 +41,7 @@ use vstd::{
 };
 use vstd_extra::{
     array_ptr, cast_ptr::*, drop_tracking::DropObligation, ghost_tree::*, ownership::*,
+    resource::flat_tree::LockedValue,
 };
 
 use crate::specs::mm::{
@@ -650,18 +651,60 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         with Tracked(owner): Tracked<&mut NodeOwner<C>>,
              Tracked(regions): Tracked<&MetaRegionOwners>,
              Tracked(cell): Tracked<&mut PtLockCell>,
+             Tracked(ticket): Tracked<
+                 Option<crate::specs::mm::page_table::arena_tree::PtParentage>,
+             >,
         requires
             old(self).inner@.invariants(*old(owner)),
             old(owner).holds(*old(cell)),
             regions.inv(),
             regions.contains(old(owner).slot_index),
             idx < NR_ENTRIES,
+            // Either this closes a rewiring of slot `idx` -- its old ticket
+            // already taken out, its new one handed in here together with the
+            // PTE that must agree with it -- or the PTE keeps pointing where
+            // it did and the slot's ticket stays put.
+            ticket matches Some(t) ==> {
+                // Needed to read `child_key` out of the PTE just written: it
+                // is the lock constant that says how a raw PTE names its
+                // child. Only a write that touches an edge needs it.
+                &&& old(owner).meta_value().lock_wf()
+                &&& crate::specs::mm::page_table::arena_tree::tickets_wf_except(*old(cell), idx as int)
+                &&& old(cell).value().slot_auth@[idx as int].node is Some
+                &&& pte.is_present()
+                &&& !pte.is_last(old(owner).level())
+                &&& old(owner).level() > 1
+                &&& t.paddr() == pte.paddr()
+                &&& t.auth() == old(cell).value().parentage_auth
+                &&& t.level() == old(cell).level() + 1
+            },
+            ticket is None ==> {
+                &&& crate::specs::mm::page_table::arena_tree::tickets_match(*old(cell))
+                &&& crate::specs::mm::page_table::arena_tree::tickets_complete(*old(cell))
+                &&& old(cell).has_edge(idx as int) ==> {
+                    &&& old(owner).meta_value().lock_wf()
+                    &&& pte.is_present()
+                    &&& !pte.is_last(old(owner).level())
+                    &&& Some(pte.paddr()) == old(cell).edge(idx as int)
+                }
+            },
         ensures
+            // ...so the bundle is assembled again.
+            crate::specs::mm::page_table::arena_tree::tickets_match(*final(cell)),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(*final(cell)),
             final(owner).inv(),
             final(owner).level() == old(owner).level(),
             final(owner).holds(*final(cell)),
             final(cell).value().meta == old(cell).value().meta,
             final(cell).lock_const() == old(cell).lock_const(),
+            // Writing a PTE moves only this slot's ticket.
+            final(cell).tickets() == if ticket is Some {
+                old(cell).tickets().insert(idx as int, ticket->Some_0)
+            } else {
+                old(cell).tickets()
+            },
+            final(cell).level() == old(cell).level(),
+            final(cell).value().slot_auth == old(cell).value().slot_auth,
             final(owner).pte_view.id() == old(owner).pte_view.id(),
             final(owner).slot_view == old(owner).slot_view,
             final(owner).metadata == old(owner).metadata,
@@ -689,9 +732,65 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             store_pte(ptr.add(idx), pte, Ordering::Release)
         }
         proof {
+            reveal(PageTablePageMeta::lock_consts_wf);
             assert(cell.value().ptes.wf());
             lemma_decode_update::<C::E>(old(owner).pte_view@, idx as int, pte);
             owner.tracked_sync_pte_model(cell);
+            let ghost before_install = *cell;
+            // Slot `idx` was left ticket-free for exactly this moment: its
+            // `child_key` now reads out the new PTE's target, so installing
+            // the ticket here is what restores `tickets_match`.
+            if ticket is Some || old(cell).has_edge(idx as int) {
+                C::E::lemma_page_table_entry_properties();
+                lemma_raw_decode::<C::E>(pte);
+                assert(before_install.value().pte_auth@[idx as int] == pte.as_usize_spec());
+                assert(before_install.value().pt_level == old(owner).level());
+                assert(before_install.value().child_of == raw_child_of_fn::<C::E>());
+                assert(before_install.value().child_key(idx as int) == Some(pte.paddr()));
+            }
+            cell.tracked_put_ticket(idx as int, ticket);
+            assert(cell.auth() == old(cell).auth());
+            assert(crate::specs::mm::page_table::arena_tree::tickets_complete(*cell)) by {
+                assert forall|i: int| #[trigger]
+                    cell.tickets().contains_key(i) implies 0 <= i < NR_ENTRIES
+                        && cell.value().slot_auth@[i].node is Some by {
+                    if i != idx {
+                        assert(old(cell).tickets().contains_key(i));
+                    }
+                }
+                assert forall|i: int|
+                    0 <= i < NR_ENTRIES && (#[trigger] cell.value().slot_auth@[i]).node
+                        is Some implies cell.tickets().contains_key(i) by {
+                    if i != idx {
+                        assert(old(cell).value().slot_auth@[i].node is Some);
+                    }
+                }
+            }
+            assert(crate::specs::mm::page_table::arena_tree::tickets_match(*cell)) by {
+                assert forall|i: int|
+                    #![trigger cell.tickets().contains_key(i)]
+                    cell.has_edge(i) implies {
+                    &&& 0 <= i < NR_ENTRIES
+                    &&& cell.value().child_key(i) == cell.edge(i)
+                    &&& cell.tickets()[i].level() == cell.level() + 1
+                } by {
+                    if i != idx {
+                        assert(old(cell).tickets().contains_key(i));
+                        assert(before_install.value().child_key(i)
+                            == old(cell).value().child_key(i));
+                    }
+                }
+            }
+            assert(crate::specs::mm::page_table::arena_tree::tickets_from(*cell)) by {
+                assert forall|i: int|
+                    0 <= i < NR_ENTRIES && #[trigger] cell.has_edge(
+                        i,
+                    ) implies cell.tickets()[i].auth() == cell.auth() by {
+                    if i != idx {
+                        assert(old(cell).has_edge(i));
+                    }
+                }
+            }
         }
     }
 
@@ -732,6 +831,10 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             lock_key_wf(owner.meta_value(), owner.slot_index),
             owner.holds(cell),
             owner.count_consistent(cell),
+            // The bundle must be fully reassembled before it goes back in
+            // the lock: whoever rewired a slot owes its ticket back.
+            crate::specs::mm::page_table::arena_tree::tickets_match(cell),
+            crate::specs::mm::page_table::arena_tree::tickets_complete(cell),
             obl.value() == owner.slot_vaddr(),
         ensures
             final(guards).guards == old(guards).guards,
@@ -854,6 +957,8 @@ impl<C: PageTableConfig> PageTablePageMeta<C> {
             is_present: |r: usize| raw_is_present::<C::E>(r),
             child_of: raw_child_of_fn::<C::E>(),
             meta: PageMetaOwner { nr_children: nr_children_perm, stray: stray_perm },
+            // A freshly allocated node is attached by its caller, not stray.
+            stray: false,
             pte_auth,
             slot_auth,
             node_tokens: Map::tracked_empty(),

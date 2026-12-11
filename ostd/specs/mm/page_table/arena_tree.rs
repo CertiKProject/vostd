@@ -6,7 +6,7 @@
 //! | a node's identity | its [`PtLockConst`], whose `key` is its physical address |
 //! | a node's lock | `PageTablePageMeta::lock`, in the metadata region |
 //! | a node's contents | the [`PtBundle`], in its lock or held by a thread |
-//! | a parent-to-child edge | a [`PtParentage`] ticket, inside the parent's bundle |
+//! | a parent-to-child edge | a [`PtParentage`] ticket, in the slot's `EntryOwner` |
 //! | the shape, as a tree | [`PtShape`] — a [`TreeNode`] of [`PtPlace`]s |
 //! | which locks a thread holds | [`Guards`], keyed by metadata-slot address |
 //!
@@ -29,11 +29,18 @@
 //!
 //! [`tickets_match`] ties each ticket to the PTE model's
 //! [`LockedValue::child_key`], so a holder cannot change where a slot points
-//! without moving the matching ticket. It is required of assembled trees
-//! ([`tree_wf`]) and not of bundles at rest: a lock's atomic invariant
-//! ([`PtLockPred`]) says nothing about tickets, which is what let the lock be
-//! re-pointed from a `flat_tree::NodeCell` to a [`PtBundle`] without changing
-//! anything it promises.
+//! without moving the matching ticket. Together with [`tickets_complete`] and
+//! [`tickets_from`] it is part of [`PtBundle::inv_bundle`], so the lock
+//! ([`PtLockPred`]) promises it: a bundle's tickets travel *inside* the
+//! bundle into its lock, and whatever the atomic invariant does not say about
+//! them is forgotten when the lock is next taken.
+//!
+//! None of the three is in `NodeOwner::holds`, and they cannot all be --
+//! rewiring a slot moves its token and its `child_key` at different moments,
+//! so one of them is always broken in between. A holder owes all three back
+//! by the time the bundle returns to its lock; see
+//! [`PtBundle::inv_bundle`] and [`tickets_wf_except`] for the hole it works
+//! through.
 //!
 //! The authority tickets are minted from
 //! ([`MetaRegionOwners::parentage`]) is recorded in each node's
@@ -41,39 +48,67 @@
 //! tell that the child answers to the same authority as its own tickets --
 //! and [`tree_wf`] needs exactly that to treat what it holds as a tree.
 //!
-//! # Staging
+//! # Where a ticket lives
 //!
-//! Nothing mints a ticket yet, so [`tickets_match`] and [`tickets_from`] hold
-//! vacuously and `lock_range` works with [`bundles_wf`], the ticket-free part
-//! of [`tree_wf`]. The operations for a ticket's whole life exist
-//! ([`MetaRegionOwners::tracked_mint_parentage`],
-//! [`PtBundle::tracked_take_ticket`]/[`PtBundle::tracked_put_ticket`],
-//! [`tracked_install`]/[`tracked_remove_edge`],
-//! [`MetaRegionOwners::tracked_release_parentage`]); what is missing is a home
-//! for a ticket while its node has no parent, and two obligations that come
-//! with it:
+//! A node's ticket rides in the `EntryOwner` of the slot that points at it,
+//! beside `node_permission`, and the two come and go together:
+//! `EntryOwner::inv` ties `parentage is Some` to `node_permission is Some`,
+//! and `EntryOwner::metaregion_sound` ties the ticket to the region's
+//! authority and to that authority's key set.
 //!
-//! - **A detached node's ticket has nowhere to live.** The counted token of a
-//!   node that is nobody's child sits in its `PageTableNode` handle, so the
-//!   ticket belongs there too -- tracked state on an exec struct, born in
-//!   `PageTableNode::alloc`, which is `external_body`. Until it has that
-//!   home, threading a ticket through
-//!   `NodeOwner::tracked_take_slot_node`/`tracked_put_slot_node` (which is
-//!   where a slot's ownership of its child changes hands, and which pin
-//!   [`PtBundle::tickets`] so it cannot change by accident) would drop the
-//!   ticket it takes.
-//! - **Minting freshness.** [`MetaRegionOwners::tracked_mint_parentage`]
-//!   leaves `!parentage@.contains_key(paddr)` to its caller; see that
-//!   function for why deriving it from the region invariant puts a release
-//!   obligation on the frame teardown paths.
+//! So a ticket exists exactly while some PTE points at the node, which is
+//! what a [`PtParentage`] means. `Child::into_pte` mints one
+//! ([`MetaRegionOwners::tracked_mint_parentage`]) as a slot takes ownership
+//! of a child; `Child::from_pte` retires it
+//! ([`MetaRegionOwners::tracked_release_parentage`]) as the slot gives that
+//! ownership up. Those are the only two places a node's parentage changes
+//! hands, which is why the wiring is confined to them.
+//!
+//! This is what dissolves the question of where a *parentless* node's ticket
+//! lives: **it has none.** A node fresh out of `PageTableNode::alloc`, and a
+//! node detached into a `PageTableFrag`, are both unticketed, and that
+//! absence is readable from `regions` alone -- no lock, no tree walk. It is
+//! also what makes minting fresh: `Child::wf` already requires
+//! `node_permission is None` of an uninstalled child, `inv` turns that into
+//! "holds no ticket", and
+//! [`MetaRegionOwners::lemma_no_parentage_from_key`] turns *that* into
+//! `no_parentage_at`, because the parentage invariant admits only
+//! page-aligned keys and `frame_to_index` is injective on those.
 //!
 //! One parent per node needs nothing extra: a [`PtParentage`] is a points-to
 //! on the parentage authority keyed by physical address, so two of them for
 //! one node are impossible by that resource's own disjointness.
 //!
+//! # Rewiring a slot
+//!
+//! A ticket enters and leaves its parent's bundle in two steps, because the
+//! two things it must agree with move at different times:
+//!
+//! 1. `NodeOwner::tracked_take_slot_node` takes the child's counted token
+//!    *and* its ticket out together, leaving the slot ticket-free. The ticket
+//!    goes to `Child::from_pte`, which retires it.
+//! 2. `Child::into_pte` mints the replacement, and
+//!    `NodeOwner::tracked_put_slot_node` puts the new token in -- but not the
+//!    ticket, because `child_key` still names the old child.
+//! 3. `PageTableNode::write_pte` writes the PTE and installs the ticket in
+//!    the same step, which is the only moment at which they can be made to
+//!    agree. It is the one route into [`PtBundle::tickets`].
+//!
+//! [`tickets_wf_except`] is the state between 1 and 3: everything holds but
+//! the one slot being rewired, which holds no ticket.
+//!
+//! The payoff is that `lock_range` now delivers a [`tree_wf`] tree rather
+//! than only the ticket-free [`bundles_wf`]: every grafted child's slot is
+//! known to hold that child's edge. That follows from [`tickets_complete`]
+//! and `PageTableOwner::pt_edge_at`, which forces a grafted child's
+//! `node_permission` to be `Some` -- so a slot that has a child owns its
+//! token, and a slot that owns a token holds its ticket.
+//!
 //! [`PtLockPred`]: crate::specs::mm::frame::meta_owners::PtLockPred
 //! [`MetaRegionOwners::parentage`]: crate::specs::mm::frame::meta_region_owners::MetaRegionOwners::parentage
 //! [`MetaRegionOwners::tracked_mint_parentage`]: crate::specs::mm::frame::meta_region_owners::MetaRegionOwners::tracked_mint_parentage
+//! [`MetaRegionOwners::tracked_release_parentage`]: crate::specs::mm::frame::meta_region_owners::MetaRegionOwners::tracked_release_parentage
+//! [`MetaRegionOwners::lemma_no_parentage_from_key`]: crate::specs::mm::frame::meta_region_owners::MetaRegionOwners::lemma_no_parentage_from_key
 use vstd::prelude::*;
 use vstd::resource::Loc;
 use vstd::resource::map::{GhostMapAuth, GhostPointsTo};
@@ -249,14 +284,28 @@ impl PtBundle {
 
     /// What the lock promises about a bundle at rest.
     ///
-    /// Node-local and ticket-free — `flat_tree::NodeCell::inv_cell` verbatim
-    /// — so a lock's atomic invariant can state it, and swapping the cell for
-    /// a bundle changes nothing it guarantees.
+    /// Node-local: `flat_tree::NodeCell::inv_cell` plus the two ticket
+    /// properties that survive a lock/unlock cycle. Those have to be here
+    /// rather than only in [`tree_wf`], because a bundle's tickets travel
+    /// *inside* the bundle into the lock: whatever the atomic invariant does
+    /// not say about them is forgotten when the lock is taken.
+    ///
+    /// All three ticket properties are here, and none is in
+    /// `NodeOwner::holds`. They cannot all be: [`tickets_complete`] ties a
+    /// ticket to the slot's counted token, which moves with
+    /// `tracked_put_slot_node`, while [`tickets_match`] ties it to the PTE
+    /// model's `child_key`, which moves with `write_pte` -- so a holder
+    /// rewiring a slot necessarily breaks one of them in between. What it
+    /// owes is to have restored all of them by the time the bundle goes
+    /// back in its lock, which is exactly what `inv_bundle` is for.
     pub open spec fn inv_bundle(self) -> bool {
         &&& self.value().inv(self.level())
         &&& self.level() < NR_LEVELS
         &&& self.level() + 1 == NR_LEVELS ==> forall|i: int|
             0 <= i < NR_ENTRIES ==> (#[trigger] self.value().child_key(i)) is None
+        &&& tickets_from(self)
+        &&& tickets_complete(self)
+        &&& tickets_match(self)
     }
 
     /// Reads the payload.
@@ -347,7 +396,9 @@ impl PtBundle {
     /// payload.
     pub proof fn tracked_put_ticket(tracked &mut self, i: int, tracked t: Option<PtParentage>)
         requires
-            !old(self).has_edge(i),
+            // Passing `None` is a no-op, so it needs no empty slot: a
+            // prop-only PTE write hands the slot's ticket straight back.
+            t is Some ==> !old(self).has_edge(i),
         ensures
             final(self).tickets() == if t is Some {
                 old(self).tickets().insert(i, t->Some_0)
@@ -356,7 +407,7 @@ impl PtBundle {
             },
             final(self).edge(i) == match t {
                 Some(x) => Some(x.paddr()),
-                None => None,
+                None => old(self).edge(i),
             },
             final(self).value() == old(self).value(),
             final(self).loc() == old(self).loc(),
@@ -444,6 +495,13 @@ pub proof fn tracked_install(
         new_value.child_key(i) == Some(child.paddr()),
         forall|j: int|
             j != i ==> #[trigger] new_value.child_key(j) == old(parent).value().child_key(j),
+        // Installing an edge is also the slot taking its child's counted
+        // token: [`tickets_complete`] ties the two, so the new payload must
+        // record that, and leave every other slot's as it was.
+        new_value.slot_auth@[i].node is Some,
+        forall|j: int|
+            0 <= j < NR_ENTRIES && j != i ==> ((#[trigger] new_value.slot_auth@[j]).node is Some)
+                == (old(parent).value().slot_auth@[j].node is Some),
     ensures
         final(parent).lock_const() == old(parent).lock_const(),
         final(parent).loc() == old(parent).loc(),
@@ -457,6 +515,32 @@ pub proof fn tracked_install(
     parent.tickets.tracked_insert(i, child);
     parent.value = new_value;
     assert(parent.tickets() =~= old(parent).tickets().insert(i, child));
+    assert(tickets_complete(*parent)) by {
+        assert forall|j: int| #[trigger]
+            parent.tickets().contains_key(j) implies 0 <= j < NR_ENTRIES
+                && parent.value().slot_auth@[j].node is Some by {
+            if j != i {
+                assert(old(parent).tickets().contains_key(j));
+            }
+        }
+        assert forall|j: int|
+            0 <= j < NR_ENTRIES && (#[trigger] parent.value().slot_auth@[j]).node
+                is Some implies parent.tickets().contains_key(j) by {
+            if j != i {
+                assert(old(parent).value().slot_auth@[j].node is Some);
+            }
+        }
+    }
+    assert(tickets_from(*parent)) by {
+        assert forall|j: int|
+            0 <= j < NR_ENTRIES && #[trigger] parent.has_edge(
+                j,
+            ) implies parent.tickets()[j].auth() == parent.auth() by {
+            if j != i {
+                assert(old(parent).has_edge(j));
+            }
+        }
+    }
 }
 
 /// Withdraws slot `i`'s edge, handing back the child's ticket. The child is
@@ -477,6 +561,11 @@ pub proof fn tracked_remove_edge(
         new_value.child_key(i) is None,
         forall|j: int|
             j != i ==> #[trigger] new_value.child_key(j) == old(parent).value().child_key(j),
+        // Withdrawing an edge gives the child's counted token back too.
+        new_value.slot_auth@[i].node is None,
+        forall|j: int|
+            0 <= j < NR_ENTRIES && j != i ==> ((#[trigger] new_value.slot_auth@[j]).node is Some)
+                == (old(parent).value().slot_auth@[j].node is Some),
     ensures
         res == old(parent).tickets()[i],
         res.auth() == old(parent).auth(),
@@ -493,6 +582,27 @@ pub proof fn tracked_remove_edge(
     let tracked res = parent.tickets.tracked_remove(i);
     parent.value = new_value;
     assert(parent.tickets() =~= old(parent).tickets().remove(i));
+    assert(tickets_complete(*parent)) by {
+        assert forall|j: int| #[trigger]
+            parent.tickets().contains_key(j) implies 0 <= j < NR_ENTRIES
+                && parent.value().slot_auth@[j].node is Some by {
+            assert(old(parent).tickets().contains_key(j));
+        }
+        assert forall|j: int|
+            0 <= j < NR_ENTRIES && (#[trigger] parent.value().slot_auth@[j]).node
+                is Some implies parent.tickets().contains_key(j) by {
+            assert(j != i);
+            assert(old(parent).value().slot_auth@[j].node is Some);
+        }
+    }
+    assert(tickets_from(*parent)) by {
+        assert forall|j: int|
+            0 <= j < NR_ENTRIES && #[trigger] parent.has_edge(
+                j,
+            ) implies parent.tickets()[j].auth() == parent.auth() by {
+            assert(old(parent).has_edge(j));
+        }
+    }
     res
 }
 
@@ -537,6 +647,139 @@ pub type PtHeldTree = TreeNode<PtBundle, NR_ENTRIES, NR_LEVELS>;
 pub open spec fn tickets_from(b: PtBundle) -> bool {
     forall|i: int|
         0 <= i < NR_ENTRIES && #[trigger] b.has_edge(i) ==> b.tickets()[i].auth() == b.auth()
+}
+
+/// What a holder has while it is rewiring slot `i`: every ticket is still
+/// right, and every slot but `i` still has the ticket its token entitles it
+/// to -- but `i` holds none, because its ticket has been taken out and its
+/// replacement is not installed until the PTE is written.
+///
+/// This is the state between `NodeOwner::tracked_take_slot_node` and
+/// `PageTableNode::write_pte`. It exists because [`tickets_complete`] and
+/// [`tickets_match`] cannot both hold throughout a rewiring: the former ties
+/// a ticket to the slot's counted token, which moves first, and the latter
+/// ties it to `child_key`, which moves last. Keeping slot `i` ticket-free in
+/// between satisfies [`tickets_match`] vacuously there, and this predicate
+/// records the one hole in [`tickets_complete`].
+pub open spec fn tickets_wf_except(b: PtBundle, i: int) -> bool {
+    &&& !b.has_edge(i)
+    &&& forall|j: int| #[trigger]
+        b.tickets().contains_key(j) ==> {
+            &&& 0 <= j < NR_ENTRIES
+            &&& b.value().slot_auth@[j].node is Some
+            &&& b.value().child_key(j) == b.edge(j)
+            &&& b.tickets()[j].level() == b.level() + 1
+        }
+    &&& forall|j: int|
+        0 <= j < NR_ENTRIES && j != i && (#[trigger] b.value().slot_auth@[j]).node is Some
+            ==> b.tickets().contains_key(j)
+}
+
+/// Both assembled-ticket clauses survive any change that leaves the tickets,
+/// which slots own a child token, and the PTE model alone -- a `nr_children`
+/// write, or a frame permission moving in or out of a slot.
+pub proof fn lemma_tickets_wf_preserved(b0: PtBundle, b1: PtBundle)
+    requires
+        tickets_match(b0),
+        tickets_complete(b0),
+        b1.tickets() == b0.tickets(),
+        b1.level() == b0.level(),
+        forall|j: int|
+            0 <= j < NR_ENTRIES ==> #[trigger] b1.value().child_key(j)
+                == b0.value().child_key(j),
+        forall|j: int|
+            0 <= j < NR_ENTRIES ==> ((#[trigger] b1.value().slot_auth@[j]).node is Some)
+                == (b0.value().slot_auth@[j].node is Some),
+    ensures
+        tickets_match(b1),
+        tickets_complete(b1),
+{
+    assert forall|j: int|
+        #![trigger b1.tickets().contains_key(j)]
+        b1.has_edge(j) implies {
+        &&& 0 <= j < NR_ENTRIES
+        &&& b1.value().child_key(j) == b1.edge(j)
+        &&& b1.tickets()[j].level() == b1.level() + 1
+    } by {
+        assert(b0.has_edge(j));
+    }
+    assert forall|j: int|
+        0 <= j < NR_ENTRIES && (#[trigger] b1.value().slot_auth@[j]).node
+            is Some implies b1.tickets().contains_key(j) by {
+        assert(b0.value().slot_auth@[j].node is Some);
+    }
+}
+
+/// An assembled bundle whose slot `i` happens to hold no ticket is already
+/// mid-rewiring for that slot -- what a PTE write on a frame or absent slot
+/// starts from.
+pub proof fn lemma_tickets_wf_except_from_wf(b: PtBundle, i: int)
+    requires
+        tickets_match(b),
+        tickets_complete(b),
+        !b.has_edge(i),
+    ensures
+        tickets_wf_except(b, i),
+{
+}
+
+/// [`tickets_match`] survives rewiring one slot, once both the PTE write and
+/// the ticket install have landed.
+///
+/// A holder breaks it for one slot in between; this is what it uses to show
+/// it has put the slot back together before the bundle returns to its lock.
+pub proof fn lemma_tickets_match_one_slot(b0: PtBundle, b1: PtBundle, i: int)
+    requires
+        tickets_match(b0),
+        0 <= i < NR_ENTRIES,
+        b1.level() == b0.level(),
+        forall|j: int| j != i ==> #[trigger] b1.edge(j) == b0.edge(j),
+        forall|j: int|
+            0 <= j < NR_ENTRIES && j != i ==> #[trigger] b1.value().child_key(j)
+                == b0.value().child_key(j),
+        forall|j: int|
+            j != i && #[trigger] b1.has_edge(j) ==> b1.tickets()[j] == b0.tickets()[j],
+        b1.has_edge(i) ==> {
+            &&& b1.value().child_key(i) == b1.edge(i)
+            &&& b1.tickets()[i].level() == b1.level() + 1
+        },
+    ensures
+        tickets_match(b1),
+{
+    assert forall|j: int|
+        #![trigger b1.tickets().contains_key(j)]
+        b1.has_edge(j) implies {
+        &&& 0 <= j < NR_ENTRIES
+        &&& b1.value().child_key(j) == b1.edge(j)
+        &&& b1.tickets()[j].level() == b1.level() + 1
+    } by {
+        if j != i {
+            assert(b0.has_edge(j));
+        }
+    }
+}
+
+/// A slot holds its child's parentage ticket exactly while it holds that
+/// child's counted token.
+///
+/// The ticket and the token are two halves of one ownership: a slot that
+/// owns the node it points at holds both, and a slot that holds neither owns
+/// nothing it points at -- an absent slot, a mapped frame, or a *borrowed*
+/// sub-table that another page table owns. `NodeOwner::tracked_take_slot_node`
+/// and `tracked_put_slot_node` move the two together, which is why this
+/// never breaks.
+///
+/// This is the clause that makes ticketing non-vacuous. A grafted child has
+/// `node_permission is Some` (`PageTableOwner::pt_edge_at`), which is the
+/// slot snapshot's `node`, so every grafted child's slot is ticketed -- what
+/// [`tree_wf_at`] asks for.
+pub open spec fn tickets_complete(b: PtBundle) -> bool {
+    &&& forall|i: int| #[trigger]
+        b.tickets().contains_key(i) ==> 0 <= i < NR_ENTRIES
+            && b.value().slot_auth@[i].node is Some
+    &&& forall|i: int|
+        0 <= i < NR_ENTRIES && (#[trigger] b.value().slot_auth@[i]).node is Some
+            ==> b.tickets().contains_key(i)
 }
 
 /// Every bundle in the tree is unlockable.
@@ -931,6 +1174,11 @@ pub proof fn tracked_update_root(
         forall|i: int|
             0 <= i < NR_ENTRIES ==> #[trigger] new_value.child_key(i)
                 == t.value().value().child_key(i),
+        // Edges may not change, so neither may which slots own a child
+        // token: [`tickets_complete`] ties the two together.
+        forall|i: int|
+            0 <= i < NR_ENTRIES ==> ((#[trigger] new_value.slot_auth@[i]).node is Some)
+                == (t.value().value().slot_auth@[i].node is Some),
     ensures
         tree_wf(res),
         complete_on(res, scope),
@@ -1242,6 +1490,10 @@ pub proof fn tracked_install_child(
         new_value.child_key(i) == Some(ticket.paddr()),
         forall|j: int|
             j != i ==> #[trigger] new_value.child_key(j) == t.value().value().child_key(j),
+        new_value.slot_auth@[i].node is Some,
+        forall|j: int|
+            0 <= j < NR_ENTRIES && j != i ==> ((#[trigger] new_value.slot_auth@[j]).node is Some)
+                == (t.value().value().slot_auth@[j].node is Some),
     ensures
         tree_wf(res),
         complete_on(res, scope),
@@ -1326,6 +1578,10 @@ pub proof fn tracked_remove_child(
         new_value.child_key(i) is None,
         forall|j: int|
             j != i ==> #[trigger] new_value.child_key(j) == t.value().value().child_key(j),
+        new_value.slot_auth@[i].node is None,
+        forall|j: int|
+            0 <= j < NR_ENTRIES && j != i ==> ((#[trigger] new_value.slot_auth@[j]).node is Some)
+                == (t.value().value().slot_auth@[j].node is Some),
     ensures
         tree_wf(res.0),
         complete_on(res.0, scope),

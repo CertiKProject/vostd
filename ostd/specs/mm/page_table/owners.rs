@@ -1739,6 +1739,10 @@ impl<C: PageTableConfig> PageTableOwner<C> {
             r0.slot_owners == r1.slot_owners,
             forall|k: int| r0.slots.contains_key(k) ==> #[trigger] r1.slots.contains_key(k),
             forall|k: int| r0.slots.contains_key(k) ==> r0.slots[k] == #[trigger] r1.slots[k],
+            // Who is whose child did not change either.
+            r0.parentage_auth() == r1.parentage_auth(),
+            forall|p: Paddr|
+                r0.parentage@.contains_key(p) == #[trigger] r1.parentage@.contains_key(p),
         ensures
             self.metaregion_sound(r1),
     {
@@ -1763,6 +1767,10 @@ impl<C: PageTableConfig> PageTableOwner<C> {
             r0.slot_owners == r1.slot_owners,
             forall|k: int| r0.slots.contains_key(k) ==> #[trigger] r1.slots.contains_key(k),
             forall|k: int| r0.slots.contains_key(k) ==> r0.slots[k] == #[trigger] r1.slots[k],
+            // Who is whose child did not change either.
+            r0.parentage_auth() == r1.parentage_auth(),
+            forall|p: Paddr|
+                r0.parentage@.contains_key(p) == #[trigger] r1.parentage@.contains_key(p),
         ensures
             subtree.subtree_satisfies(path, Self::metaregion_sound_pred(r1)),
         decreases INC_LEVELS - subtree.level(),
@@ -1807,6 +1815,12 @@ impl<C: PageTableConfig> PageTableOwner<C> {
                     e.meta_slot_paddr() is Some ==> frame_to_index(e.meta_slot_paddr()->0)
                         != changed_idx,
             ),
+            // Parentage may move only at the one slot that changed, which no
+            // entry of this subtree references.
+            r0.parentage_auth() == r1.parentage_auth(),
+            forall|p: Paddr|
+                frame_to_index(p) != changed_idx ==> (r0.parentage@.contains_key(p)
+                    == #[trigger] r1.parentage@.contains_key(p)),
         ensures
             subtree.subtree_satisfies(path, Self::metaregion_sound_pred(r1)),
         decreases INC_LEVELS - subtree.level(),

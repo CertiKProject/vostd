@@ -3,12 +3,18 @@ use vstd_extra::{cast_ptr::Repr, ownership::*, raw_ptr::ExposedPointsTo};
 
 use crate::specs::{arch::*, mm::frame::mapping::*};
 
-use super::{meta_owners::MetaSlotOwner, *};
+use super::{
+    meta_owners::{MetaSlotOwner, PageUsage},
+    *,
+};
 use crate::mm::{
     Paddr,
     frame::{
         linked_list::Link,
-        meta::{AnyFrameMeta, META_SLOT_SIZE, MetaSlot, REF_COUNT_MAX, mapping::frame_to_meta},
+        meta::{
+            AnyFrameMeta, META_SLOT_SIZE, MetaSlot, REF_COUNT_MAX, REF_COUNT_UNUSED,
+            mapping::frame_to_meta,
+        },
     },
     kspace::FRAME_METADATA_RANGE,
 };
@@ -62,6 +68,26 @@ impl Inv for MetaRegionOwners {
                     &&& self.slot_owners[i].slot_vaddr == self.slots[i].addr()
                 }
         }
+        &&& {
+            // One ticket per live page table node. A node holds its ticket
+            // for its whole life -- in its parent while attached, in itself
+            // once detached -- so this is deliberately NOT phrased in terms
+            // of being referenced.
+            //
+            // The contrapositive is what makes minting possible: a slot that
+            // is unused, or is not a page table, has no ticket out, so a
+            // fresh one can be made for it.
+            forall|p: Paddr| #[trigger]
+                self.parentage@.contains_key(p) ==> {
+                    // The key is a frame address, so `frame_to_index` is
+                    // injective on it: one slot, one possible key.
+                    &&& p % PAGE_SIZE == 0
+                    &&& 0 <= frame_to_index(p) < max_meta_slots()
+                    &&& self.slot_owners[frame_to_index(p)].usage == PageUsage::PageTable
+                    &&& self.slot_owners[frame_to_index(p)].ref_count() != REF_COUNT_UNUSED
+                    &&& !self.slot_owners[frame_to_index(p)].paths_in_pt.is_empty()
+                }
+        }
     }
 }
 
@@ -69,6 +95,88 @@ impl MetaRegionOwners {
     /// The authority that this region's page table node tickets come from.
     pub open spec fn parentage_auth(self) -> vstd::resource::Loc {
         self.parentage.id()
+    }
+
+    /// Edges were only installed, never retired: every node that was
+    /// somebody's child still is, under the same authority.
+    ///
+    /// What a descent through the page table does -- it may graft new nodes
+    /// in, but it detaches nothing.
+    pub open spec fn parentage_grown_from(self, r0: MetaRegionOwners) -> bool {
+        &&& self.parentage_auth() == r0.parentage_auth()
+        &&& forall|p: Paddr| #[trigger]
+            r0.parentage@.contains_key(p) ==> self.parentage@.contains_key(p)
+    }
+
+    /// No outstanding parentage ticket names the node at slot `index`.
+    ///
+    /// What a caller must establish before returning that slot to unused or
+    /// repurposing it: a node may not be freed while someone still holds the
+    /// right to call it their child.
+    pub open spec fn no_parentage_at(self, index: int) -> bool {
+        forall|p: Paddr| #[trigger]
+            self.parentage@.contains_key(p) ==> frame_to_index(p) != index
+    }
+
+    /// A slot whose own frame address holds no ticket holds none at all.
+    ///
+    /// The parentage invariant admits only page-aligned keys, and
+    /// `frame_to_index` is injective on those, so the one key that could
+    /// name this slot is the slot's own address. This is the route an
+    /// *attach* uses: the entry it is installing already says its node is
+    /// unticketed, and this turns that into [`Self::no_parentage_at`].
+    pub proof fn lemma_no_parentage_from_key(self, paddr: Paddr)
+        requires
+            self.inv(),
+            paddr % PAGE_SIZE == 0,
+            !self.parentage@.contains_key(paddr),
+        ensures
+            self.no_parentage_at(frame_to_index(paddr)),
+    {
+        broadcast use crate::specs::mm::frame::mapping::lemma_frame_to_index_injective;
+
+        reveal(<MetaRegionOwners as Inv>::inv);
+        assert forall|p: Paddr| #[trigger]
+            self.parentage@.contains_key(p) implies frame_to_index(p) != frame_to_index(
+            paddr,
+        ) by {
+            assert(p % PAGE_SIZE == 0);
+            assert(p != paddr);
+        }
+    }
+
+    /// An unused slot has no ticket out, by the same contrapositive. This is
+    /// the route minting uses: a slot claimed from unused is ticket-free.
+    pub proof fn lemma_no_parentage_if_unused(self, index: int)
+        requires
+            self.inv(),
+            self.slot_owners[index].ref_count() == REF_COUNT_UNUSED,
+        ensures
+            self.no_parentage_at(index),
+    {
+    }
+
+    /// A slot nothing references has no ticket out. This is the route a
+    /// teardown path uses, from the referencedness it already tracks.
+    pub proof fn lemma_no_parentage_if_unreferenced(self, index: int)
+        requires
+            self.inv(),
+            self.slot_owners[index].paths_in_pt.is_empty(),
+        ensures
+            self.no_parentage_at(index),
+    {
+    }
+
+    /// A slot that is not a page table has no ticket out, by the same
+    /// contrapositive. This is how an ordinary frame discharges
+    /// [`Self::no_parentage_at`] when it is still referenced.
+    pub proof fn lemma_no_parentage_if_not_page_table(self, index: int)
+        requires
+            self.inv(),
+            self.slot_owners[index].usage != PageUsage::PageTable,
+        ensures
+            self.no_parentage_at(index),
+    {
     }
 
     /// Mints the parentage ticket of a page table node freshly allocated at
@@ -94,20 +202,40 @@ impl MetaRegionOwners {
         level: nat,
     ) -> (tracked res: crate::specs::mm::page_table::arena_tree::PtParentage)
         requires
-            !old(self).parentage@.contains_key(paddr),
+            old(self).inv(),
+            // The slot must already be the live, referenced page table node
+            // this region's parentage invariant expects of a ticketed slot.
+            0 <= frame_to_index(paddr) < max_meta_slots(),
+            paddr % PAGE_SIZE == 0,
+            old(self).slot_owners[frame_to_index(paddr)].usage == PageUsage::PageTable,
+            old(self).slot_owners[frame_to_index(paddr)].ref_count() != REF_COUNT_UNUSED,
+            !old(self).slot_owners[frame_to_index(paddr)].paths_in_pt.is_empty(),
+            old(self).no_parentage_at(frame_to_index(paddr)),
         ensures
             *final(self) == (MetaRegionOwners { parentage: final(self).parentage, ..*old(self) }),
             final(self).parentage_auth() == old(self).parentage_auth(),
             final(self).parentage@ == old(self).parentage@.insert(paddr, level),
+            final(self).inv(),
             res.auth() == final(self).parentage_auth(),
             res.paddr() == paddr,
             res.level() == level,
     {
-        crate::specs::mm::page_table::arena_tree::PtParentage::tracked_new(
+        let tracked res = crate::specs::mm::page_table::arena_tree::PtParentage::tracked_new(
             &mut self.parentage,
             paddr,
             level,
-        )
+        );
+        assert forall|q: Paddr| #[trigger] self.parentage@.contains_key(q) implies {
+            &&& 0 <= frame_to_index(q) < max_meta_slots()
+            &&& self.slot_owners[frame_to_index(q)].usage == PageUsage::PageTable
+            &&& self.slot_owners[frame_to_index(q)].ref_count() != REF_COUNT_UNUSED
+            &&& !self.slot_owners[frame_to_index(q)].paths_in_pt.is_empty()
+        } by {
+            if q != paddr {
+                assert(old(self).parentage@.contains_key(q));
+            }
+        }
+        res
     }
 
     /// Hands a node's ticket back, retiring its key.
@@ -125,6 +253,7 @@ impl MetaRegionOwners {
             *final(self) == (MetaRegionOwners { parentage: final(self).parentage, ..*old(self) }),
             final(self).parentage_auth() == old(self).parentage_auth(),
             final(self).parentage@ == old(self).parentage@.remove(ticket.paddr()),
+            old(self).inv() ==> final(self).inv(),
     {
         ticket.tracked_into_auth(&mut self.parentage);
     }

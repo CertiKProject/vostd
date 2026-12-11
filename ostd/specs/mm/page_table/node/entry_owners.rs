@@ -27,6 +27,7 @@ use crate::specs::mm::frame::frame_specs::FrameRawPerms;
 
 verus! {
 
+
 /// # Verification Design
 /// The proof-side snapshot for a page table leaf: a frame mapped in a node. Asterinas
 /// supports huge pages, so it is not necessarily at level 1.
@@ -131,7 +132,12 @@ impl<C: PageTableConfig> EntryOwner<C> {
     }
 
     pub open spec fn new_absent(path: TreePath<NR_ENTRIES>, parent_level: PagingLevel) -> Self {
-        EntryOwner { kind: EntryOwnerKind::Absent, node_permission: None, path, parent_level }
+        EntryOwner {
+            kind: EntryOwnerKind::Absent,
+            node_permission: None,
+            path,
+            parent_level,
+        }
     }
 
     pub open spec fn new_frame(
@@ -407,6 +413,15 @@ impl<C: PageTableConfig> EntryOwner<C> {
             &&& regions.slot_owners[idx].slot_vaddr == self.node().slot_vaddr()
             &&& regions.slots[idx].value().wf(regions.slot_owners[idx])
             &&& regions.slot_owners[idx].paths_in_pt == set![self.path]
+            // A node is ticketed exactly while a PTE points at it. The
+            // ticket *is* the edge, so it is minted when a slot takes
+            // ownership of the node and released when the slot gives it up;
+            // a node nobody points at -- freshly allocated, or detached --
+            // has none. The ticket's linearity is what makes "somebody's
+            // child" unforgeable, and its absence is what marks a fragment.
+            &&& (self.node_permission is Some <==> regions.parentage@.contains_key(
+                self.meta_slot_paddr()->0,
+            ))
             &&& self.node().metaregion_sound_node(regions)
         } else if self.is_frame() {
             let idx = frame_to_index(self.meta_slot_paddr()->0);
@@ -485,6 +500,45 @@ impl<C: PageTableConfig> EntryOwner<C> {
         C::lemma_none_perm_well_formed(self.frame().mapped_pa, regions);
     }
 
+    /// `metaregion_sound` survives retiring somebody else's edge.
+    ///
+    /// Keys only leave the parentage authority, and not this entry's own, so
+    /// the only clause that reads parentage still holds: an entry whose slot
+    /// owns no child token needs the key *absent*, and a shrinking map keeps
+    /// it absent.
+    pub proof fn lemma_metaregion_sound_parentage_shrunk(
+        self,
+        r0: MetaRegionOwners,
+        r1: MetaRegionOwners,
+    )
+        requires
+            self.inv(),
+            self.metaregion_sound(r0),
+            r1 == (MetaRegionOwners { parentage: r1.parentage, ..r0 }),
+            r1.parentage_auth() == r0.parentage_auth(),
+            forall|p: Paddr|
+                #[trigger] r1.parentage@.contains_key(p) ==> r0.parentage@.contains_key(p),
+            self.node_permission is Some ==> r1.parentage@.contains_key(
+                self.meta_slot_paddr()->0,
+            ),
+        ensures
+            self.metaregion_sound(r1),
+    {
+        if self.is_frame() {
+            let pa = self.frame().mapped_pa;
+            let idx = frame_to_index(pa);
+            assert(r0.slots[idx] == r1.slots[idx]);
+            assert(r0.slot_owners[idx].metadata_perm.id()
+                == r1.slot_owners[idx].metadata_perm.id());
+            C::lemma_perm_well_formed_with_region_preserved(
+                pa,
+                Tracked(self.frame_permission()),
+                r0,
+                r1,
+            );
+        }
+    }
+
     /// `metaregion_sound` transfers when `slot_owners` matches and `slots` is a superset.
     /// For nodes: only `slot_owners` matters. For frames: `slots.contains_key` and `slots[idx]`
     /// must be preserved, which holds when `slots` is a superset with values unchanged.
@@ -495,6 +549,11 @@ impl<C: PageTableConfig> EntryOwner<C> {
             r0.slot_owners == r1.slot_owners,
             forall|k: int| r0.slots.contains_key(k) ==> #[trigger] r1.slots.contains_key(k),
             forall|k: int| r0.slots.contains_key(k) ==> r0.slots[k] == #[trigger] r1.slots[k],
+            // Who is whose child did not change either, and the tickets
+            // still answer to the same authority.
+            r0.parentage_auth() == r1.parentage_auth(),
+            forall|p: Paddr|
+                r0.parentage@.contains_key(p) == #[trigger] r1.parentage@.contains_key(p),
         ensures
             self.metaregion_sound(r1),
     {
@@ -593,6 +652,12 @@ impl<C: PageTableConfig> EntryOwner<C> {
                 != changed_idx,
             self.meta_slot_paddr() is Some && frame_to_index(self.meta_slot_paddr()->0)
                 == changed_idx ==> r1.inv(),
+            // Parentage may move only at the one slot that changed, which
+            // this entry does not reference.
+            r0.parentage_auth() == r1.parentage_auth(),
+            forall|p: Paddr|
+                frame_to_index(p) != changed_idx ==> (r0.parentage@.contains_key(p)
+                    == #[trigger] r1.parentage@.contains_key(p)),
         ensures
             self.metaregion_sound(r1),
     {

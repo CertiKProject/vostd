@@ -28,6 +28,8 @@ use crate::{
 
 verus! {
 
+use crate::specs::mm::page_table::arena_tree::PtParentage;
+
 /// A page table entry that owns the child of a page table node if present.
 pub enum Child<C: PageTableConfig> {
     /// A child page table node.
@@ -63,19 +65,49 @@ impl<C: PageTableConfig> Child<C> {
     ///   `token` stays `None`.
     #[verus_spec(res =>
         with Tracked(owner): Tracked<&mut EntryOwner<C>>,
-            -> token: Tracked<Option<crate::specs::mm::frame::meta_owners::FracMetadataPerm>>,
+             Tracked(regions): Tracked<&mut MetaRegionOwners>,
+            -> out: Tracked<(
+                Option<crate::specs::mm::frame::meta_owners::FracMetadataPerm>,
+                Option<PtParentage>,
+            )>,
         requires
             old(owner).inv(),
             self.wf(*old(owner)),
             self matches Child::Frame(paddr, level, prop) ==> C::E::new_page_req(paddr, level, prop),
+            old(regions).inv(),
+            old(owner).metaregion_sound(*old(regions)),
         ensures
             final(owner).inv(),
             final(owner).match_pte(res, final(owner).parent_level),
             *final(owner) == old(owner).into_pte_owner_spec(self),
-            token@ == final(owner).node_permission,
+            out@.0 == final(owner).node_permission,
+            // The child's edge, minted here, travels out with its token so
+            // the caller can install both into the parent's bundle.
+            old(owner).is_node() ==> (out@.1 matches Some(t) && {
+                &&& t.auth() == final(regions).parentage_auth()
+                &&& t.paddr() == old(owner).meta_slot_paddr()->0
+                &&& t.level() == (NR_LEVELS - old(owner).node().level()) as nat
+            }),
+            !old(owner).is_node() ==> out@.1 is None,
             old(owner).is_node() ==> res == C::E::new_pt(
                 meta_to_frame(old(owner).node().slot_vaddr()),
             ),
+            // Installing the child mints its edge; nothing else about the
+            // region moves.
+            final(regions).inv(),
+            *final(regions) == (MetaRegionOwners {
+                parentage: final(regions).parentage,
+                ..*old(regions)
+            }),
+            final(regions).parentage_auth() == old(regions).parentage_auth(),
+            old(owner).is_node() ==> final(regions).parentage@ == old(regions).parentage@.insert(
+                old(owner).meta_slot_paddr()->0,
+                (NR_LEVELS - old(owner).node().level()) as nat,
+            ),
+            // A frame or absent child has no edge to mint, so the region is
+            // untouched.
+            !old(owner).is_node() ==> *final(regions) == *old(regions),
+            final(owner).metaregion_sound(*final(regions)),
     )]
     pub fn into_pte(self) -> C::E {
         proof {
@@ -90,20 +122,34 @@ impl<C: PageTableConfig> Child<C> {
                 let paddr = node.start_paddr();
                 proof_decl! {
                     let tracked t = node.tracked_metadata_perm.tracked_take();
+                    let tracked ticket: PtParentage;
                 }
                 proof {
+                    // Mint the edge. `metaregion_sound` says the slot is a
+                    // live, referenced page-table node with a path, and `wf`
+                    // says no PTE points at it yet -- which `inv` ties to its
+                    // holding no ticket, giving minting its freshness.
+                    let pa = owner.meta_slot_paddr()->0;
+                    regions.lemma_no_parentage_from_key(pa);
+                    // The arch flat-tree level, which is what a bundle's
+                    // `level()` is measured in -- not `tree_level`, which
+                    // counts from `C::NR_LEVELS`.
+                    ticket = regions.tracked_mint_parentage(
+                        pa,
+                        (NR_LEVELS - owner.node().level()) as nat,
+                    );
                     owner.node_permission = Some(t);
                 }
                 let _ = ManuallyDrop::new(node);
-                proof_with!(|= Tracked(Some(t)));
+                proof_with!(|= Tracked((Some(t), Some(ticket))));
                 C::E::new_pt(paddr)
             },
             Child::Frame(paddr, level, prop) => {
-                proof_with!(|= Tracked(None));
+                proof_with!(|= Tracked((None, None)));
                 C::E::new_page(paddr, level, prop)
             },
             Child::None => {
-                proof_with!(|= Tracked(None));
+                proof_with!(|= Tracked((None, None)));
                 C::E::new_absent()
             },
         }
@@ -132,17 +178,43 @@ impl<C: PageTableConfig> Child<C> {
     /// - The returned child satisfies [`Child::invariants`] with the updated
     ///   entry owner and the supplied metadata region.
     #[verus_spec(res =>
-        with Tracked(regions): Tracked<& MetaRegionOwners>,
+        with Tracked(regions): Tracked<&mut MetaRegionOwners>,
              Tracked(entry_own): Tracked<&mut EntryOwner<C>>,
              Tracked(token): Tracked<Option<crate::specs::mm::frame::meta_owners::FracMetadataPerm>>,
+             Tracked(ticket): Tracked<Option<PtParentage>>,
         requires
-            old(entry_own).pte_invariants(pte, *regions),
+            old(entry_own).pte_invariants(pte, *old(regions)),
             token == old(entry_own).node_permission,
             level == old(entry_own).parent_level,
+            // The edge comes back with the token, out of the parent's bundle.
+            old(entry_own).is_node() ==> (ticket matches Some(t) && {
+                &&& t.auth() == old(regions).parentage_auth()
+                &&& t.paddr() == old(entry_own).meta_slot_paddr()->0
+            }),
+            !old(entry_own).is_node() ==> ticket is None,
         ensures
-            res.invariants(*final(entry_own), *regions),
-            res == Child::<C>::from_pte_spec(pte, level, *regions, old(entry_own).node_permission),
+            res.invariants(*final(entry_own), *final(regions)),
+            res == Child::<C>::from_pte_spec(
+                pte,
+                level,
+                *old(regions),
+                old(entry_own).node_permission,
+            ),
             *final(entry_own) == old(entry_own).from_pte_owner_spec(),
+            // Taking the child back retires its edge; nothing else about the
+            // region moves.
+            final(regions).inv(),
+            *final(regions) == (MetaRegionOwners {
+                parentage: final(regions).parentage,
+                ..*old(regions)
+            }),
+            final(regions).parentage_auth() == old(regions).parentage_auth(),
+            old(entry_own).is_node() ==> final(regions).parentage@ == old(
+                regions,
+            ).parentage@.remove(old(entry_own).meta_slot_paddr()->0),
+            // A frame or absent child had no edge to retire, so the region is
+            // untouched.
+            !old(entry_own).is_node() ==> *final(regions) == *old(regions),
     )]
     pub unsafe fn from_pte(pte: C::E, level: PagingLevel) -> Self {
         if !pte.is_present() {
@@ -160,6 +232,11 @@ impl<C: PageTableConfig> Child<C> {
 
             let tracked permission = token.tracked_unwrap();
             proof {
+                // Release the edge: the slot is giving up its claim on this
+                // node, so the right to call it a child goes back to the
+                // authority. `metaregion_sound` says the ticket we hold
+                // answers to that authority.
+                regions.tracked_release_parentage(ticket.tracked_unwrap());
                 entry_own.node_permission = None;
             }
             // SAFETY: The caller ensures that this node was created by

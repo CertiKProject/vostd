@@ -420,6 +420,8 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                         regions,
                     ).ref_count(i),
                 regions.slot_owners.dom() == old(regions).slot_owners.dom(),
+                // A query installs no edges and retires none.
+                regions.parentage == old(regions).parentage,
                 forall|idx: int|
                     #![trigger regions.slot_owners[idx]]
                     old(regions).contains(idx) ==> {
@@ -2542,7 +2544,8 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             level >= 1,
         ensures
             final(regions).slots == old(regions).slots,
-            final(regions).parentage == old(regions).parentage,
+            // A descent may graft new nodes in, but detaches nothing.
+            final(regions).parentage_grown_from(*old(regions)),
             final(self).0.invariants(*final(owner), *final(regions), *final(guards)),
             final(owner).va == old(owner).va,
             final(self).0.guard_level == old(self).0.guard_level,
@@ -2595,7 +2598,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         #[verus_spec(
             invariant
                 regions.slots == old(regions).slots,
-                regions.parentage == old(regions).parentage,
+                regions.parentage_grown_from(*old(regions)),
                 owner.inv(),
                 owner0.inv(),
                 owner.va == owner0.va,
@@ -3103,7 +3106,12 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             allowed_to_panic_if(old(self).map_panic_conditions(item)),
         ensures
             final(regions).slots == old(regions).slots,
-            final(regions).parentage == old(regions).parentage,
+            // `map` both grafts nodes in on the way down and retires the
+            // displaced child's edge, and the displaced entry is only
+            // identified after the descent, so there is no name here for
+            // the keys that moved. Only the authority is claimed; callers
+            // that need a node's parentage state read it from `regions`.
+            final(regions).parentage_auth() == old(regions).parentage_auth(),
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) && old(regions).ref_count(idx) != REF_COUNT_UNUSED ==> {
                     &&& final(regions).slot_owners[idx].metadata_perm.id()
@@ -3710,6 +3718,11 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
     /// - **New entry validity**: `new_owner` must be a valid ownership subtree at the
     ///   correct tree level and path, with `new_child.wf(new_owner.value)`.
     /// - **Region tracking**: `new_owner.value` must already satisfy `metaregion_sound`.
+    /// - **Whole sub-tree held**: if the entry being replaced is a page table node, its
+    ///   whole VA range must lie inside `barrier_va`. This is strictly stronger than the
+    ///   neighbouring `in_barrier_va()`, which constrains only `va`: the cursor locks every
+    ///   node that *overlaps* the barrier, so a node straddling it does not have its whole
+    ///   sub-tree held, and `dfs_mark_stray_and_unlock` could not tear it down.
     /// ## Postconditions
     /// - **Safety Invariants**: the global safety invariants hold after the call.
     /// - **Correctness**: the abstract mappings are updated by removing the old
@@ -3759,7 +3772,14 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             ),
         ensures
             final(regions).slots == old(regions).slots,
-            final(regions).parentage == old(regions).parentage,
+            // The displaced child's edge is retired. No edge is minted here:
+            // the incoming child is never a page table node.
+            Entry::<C>::parentage_replaced(
+                old(owner).cur_entry_owner(),
+                new_owner.value(),
+                *old(regions),
+                *final(regions),
+            ),
             forall|idx: int| #![trigger final(regions).slot_owners[idx]]
                 old(regions).contains(idx) ==> {
                     &&& final(regions).slot_owners[idx].metadata_perm.id()
@@ -3871,7 +3891,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         let tracked mut continuation = owner.continuations.tracked_remove(owner.level - 1);
         let ghost cont0 = continuation;
 
-        let tracked old_child_owner = continuation.tracked_take_child();
+        let tracked mut old_child_owner = continuation.tracked_take_child();
         let tracked mut parent_cell = owner.cells.tracked_remove(parent_addr);
 
         let ghost cont1 = continuation;
@@ -4206,8 +4226,8 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                     assert(child0 == owner0.cur_subtree());
                     assert(child0.value().parent_level == owner0.level);
                     assert(vaddr_of::<C>(old_path) == owner0.cur_va_range().start);
-                    assert(owner0.cur_va_range().end as int == owner0.cur_va_range().start as int
-                        + page_size::<C>(owner0.level) as int);
+                    assert(owner0.cur_va_range().end == owner0.cur_va_range().start as int
+                        + page_size::<C>(owner0.level));
                     assert(child0.subtree_satisfies(old_path, f_unl));
                     assert(locking::pt_at(PageTableOwner(child0), old_path));
                     locking::lemma_subtree_within_barrier(child0, old_path, barrier);
@@ -4263,8 +4283,8 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                     assert(locking::children_no_guard(old_child_owner, *guards));
                 }
                 let num_frames = unsafe {
-                    #[verus_spec(with Tracked(&old_child_owner), Tracked(&mut owner.cells), Tracked(guards),
-                        Tracked(regions), Tracked(root_obl), Ghost(subtree_count))]
+                    #[verus_spec(with Tracked(&mut old_child_owner), Tracked(&mut owner.cells), Tracked(guards),
+                        Tracked(regions), Tracked(root_obl))]
                     locking::dfs_mark_stray_and_unlock(rcu_guard, locked_pt)
                 };
                 proof {

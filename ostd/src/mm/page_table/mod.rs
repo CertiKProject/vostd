@@ -900,6 +900,7 @@ impl PageTable<KernelPtConfig> {
                 = kernel_owner.0.tracked_borrow_value().tracked_borrow_node();
             let tracked mut new_pt_owner_val: PageTableOwner<UserPtConfig>
                 = new_pt_owner.tracked_take();
+            let ghost fresh_subtree = new_pt_owner_val.0;
             let tracked mut new_node_owner: NodeOwner<UserPtConfig> = {
                 let tracked new_pt_value = new_pt_owner_val.0.tracked_borrow_mut_value();
                 new_pt_value.tracked_take_node()
@@ -912,6 +913,14 @@ impl PageTable<KernelPtConfig> {
         proof {
             assert(kernel_owner.0.value().is_node());
             assert(kernel_owner.0.value().metaregion_sound(*regions));
+            // The new root is freshly allocated, so no slot of it owns a
+            // child token -- the kernel halves it is about to point at stay
+            // owned by the kernel page table.
+            assert forall|j: int|
+                0 <= j < NR_ENTRIES implies (#[trigger] new_node_owner.slot_view@[j]).node
+                is None by {
+                assert(fresh_subtree.value().node().slot_view@[j].node is None);
+            }
         }
         // The lock cells are held here, apart from the page table owners: the
         // kernel root's provides the permission to read its PTEs, and is given
@@ -949,6 +958,14 @@ impl PageTable<KernelPtConfig> {
                 // The new node owner's invariants and guard relation.
                 new_node_owner.inv(),
                 new_node_owner.holds(new_lock_cell),
+                // Each `write_pte` gives these back, and the next one needs
+                // them. The borrowed slots own no child token -- the kernel
+                // page table keeps it -- so none of them is ticketed.
+                crate::specs::mm::page_table::arena_tree::tickets_match(new_lock_cell),
+                crate::specs::mm::page_table::arena_tree::tickets_complete(new_lock_cell),
+                forall|j: int|
+                    0 <= j < NR_ENTRIES ==> (#[trigger] new_node_owner.slot_view@[j]).node
+                        is None,
                 new_node_owner.relate_guard(new_node),
                 regions.contains(new_node_owner.slot_index),
         {
@@ -1033,8 +1050,15 @@ impl PageTable<KernelPtConfig> {
             proof {
                 assert(regions.contains(new_node_owner.slot_index));
             }
+            proof {
+                assert(new_lock_cell.value().slot_auth@[i as int].node is None);
+                assert(!new_lock_cell.has_edge(i as int));
+            }
             unsafe {
-                #[verus_spec(with Tracked(&mut new_node_owner), Tracked(&*regions), Tracked(&mut new_lock_cell))]
+                // A borrowed slot -- the user root's kernel half -- owns
+                // neither the child's token nor its edge: the ticket stays
+                // with the kernel page table.
+                #[verus_spec(with Tracked(&mut new_node_owner), Tracked(&*regions), Tracked(&mut new_lock_cell), Tracked(None))]
                 new_node.write_pte(i, pte)
             };
         }
@@ -1123,6 +1147,15 @@ impl<C: PageTableConfig> PageTable<C> {
             r.root.slot_vaddr() == (final(owner)@->0).0.value().node().slot_vaddr(),
             (final(owner)@->0).0.value().metaregion_sound(*final(regions)),
             r.relates_owner(final(owner)@->0, *final(regions)),
+            // A fresh page table's slots own nothing: no child-node token in
+            // any slot, and so -- by `PtBundle::tickets_complete` -- no
+            // parentage ticket either. A caller pointing one of these slots
+            // at a *borrowed* sub-table needs this: it is what says the slot
+            // is not quietly rewiring an edge it already owned.
+            forall|j: int|
+                0 <= j < NR_ENTRIES ==> ((#[trigger] (
+                    final(owner)@->0
+                ).0.value().node().slot_view@[j]).node is None),
             final(regions).inv(),
             final(guards).unlocked((final(owner)@->0).0.value().node().slot_vaddr()),
             // Allocating a fresh node does not change the lock set, so any node

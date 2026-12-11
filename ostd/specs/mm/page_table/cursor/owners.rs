@@ -1685,6 +1685,12 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             forall|k: int|
                 regions0.slots.contains_key(k) ==> regions0.slots[k]
                     == #[trigger] regions1.slots[k],
+            // Who is whose child did not change either.
+            regions0.parentage_auth() == regions1.parentage_auth(),
+            forall|p: Paddr|
+                regions0.parentage@.contains_key(p) == #[trigger] regions1.parentage@.contains_key(
+                    p,
+                ),
         ensures
             self.metaregion_sound(regions1),
     {
