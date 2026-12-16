@@ -969,6 +969,14 @@ impl<C: PageTableConfig> PageTableOwner<C> {
         };
         assert(owner.value().is_node());
         assert(depth > 0);
+        // Restating the `assert forall` above as a plain fact lets Z3 match
+        // it against the unfolded `pt_complete_at(depth)`; without it the
+        // final assertion failed.
+        assert(forall|i: int|
+            #![trigger owner.has_child(i)]
+            0 <= i < NR_ENTRIES ==> owner.has_child(i) && PageTableOwner(
+                owner.child(i),
+            ).pt_complete_at((depth - 1) as nat));
         assert(PageTableOwner(owner).pt_complete_at(depth));
         // Unfold the parent after establishing the opaque child invariants.
         reveal(PageTableOwner::pt_inv_at_depth);
