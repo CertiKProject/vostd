@@ -47,7 +47,6 @@ pub proof fn subtree_unlock_upgrade<'rcu, C: PageTableConfig>(
     requires
         subtree.inv(),
         PageTableOwner::<C>(subtree).pt_inv(),
-        PageTableOwner::<C>(subtree).pt_complete(),
         subtree.subtree_satisfies(path, PageTableOwner::<C>::metaregion_sound_pred(regions)),
         subtree.subtree_satisfies(
             path,
@@ -95,7 +94,7 @@ pub proof fn subtree_unlock_upgrade<'rcu, C: PageTableConfig>(
 
             let child_path = path.push_tail(i);
 
-            PageTableOwner::<C>(subtree).pt_inv_unroll(i);
+            PageTableOwner::<C>(subtree).pt_inv_unroll_present(i);
 
             subtree_unlock_upgrade(
                 child,

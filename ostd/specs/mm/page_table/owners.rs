@@ -883,7 +883,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
     pub proof fn pt_inv_non_node(self, i: int)
         requires
             self.pt_inv(),
-            self.pt_complete(),
             !self.0.value().is_node(),
             0 <= i < NR_ENTRIES,
         ensures
@@ -1218,7 +1217,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
     pub proof fn lemma_view_rec_vaddr_range(self, path: TreePath<NR_ENTRIES>, m: Mapping)
         requires
             self.pt_inv(),
-            self.pt_complete(),
             path.inv(),
             path.len() <= C::NR_LEVELS,
             path.len() == self.0.level(),
@@ -1258,7 +1256,7 @@ impl<C: PageTableConfig> PageTableOwner<C> {
                 0 <= i < self.0.children().len() && self.0.children()[i] is Some && PageTableOwner(
                     self.0.children()[i].unwrap(),
                 ).view_rec(path.push_tail(i)).contains(m);
-            self.pt_inv_unroll(i);
+            self.pt_inv_unroll_present(i);
             let child = PageTableOwner(self.0.children()[i].unwrap());
             child.lemma_view_rec_vaddr_range(path.push_tail(i), m);
             Self::lemma_vaddr_push_tail_eq(path, i);
@@ -1284,7 +1282,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
     )
         requires
             self.pt_inv(),
-            self.pt_complete(),
             path.inv(),
             1 <= path.len() <= C::NR_LEVELS,
             path.len() == self.0.level(),
@@ -1320,7 +1317,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
     )
         requires
             PageTableOwner(subtree).pt_inv(),
-            PageTableOwner(subtree).pt_complete(),
             subtree.value().path == path,
         ensures
             subtree.subtree_satisfies(path, Self::path_correct_pred()),
@@ -1333,7 +1329,7 @@ impl<C: PageTableConfig> PageTableOwner<C> {
                 #[trigger] subtree.children()[i]) is Some implies subtree.children()[i].unwrap().subtree_satisfies(
             path.push_tail(i), Self::path_correct_pred()) by {
                 if subtree.value().is_node() {
-                    PageTableOwner(subtree).pt_inv_unroll(i);
+                    PageTableOwner(subtree).pt_inv_unroll_present(i);
                     // pt_edge_at: child.value.path == subtree.value.path.push_tail(i)
                     Self::lemma_pt_inv_implies_path_correct(
                         subtree.children()[i].unwrap(),
@@ -1364,7 +1360,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
     )
         requires
             self.pt_inv(),
-            self.pt_complete(),
             path.inv(),
             path.len() <= C::NR_LEVELS,
             path.len() == self.0.level(),
@@ -1415,7 +1410,7 @@ impl<C: PageTableConfig> PageTableOwner<C> {
                 #[trigger] self.0.children()[i]) is Some implies self.0.children()[i].unwrap().subtree_satisfies(
             path.push_tail(i), g) by {
                 if self.0.value().is_node() {
-                    self.pt_inv_unroll(i);
+                    self.pt_inv_unroll_present(i);
                     let child = PageTableOwner(self.0.children()[i].unwrap());
                     // child.view_rec ⊆ self.view_rec(path) ⊆ ambient
                     // path-correctness passes to the child.
@@ -1435,7 +1430,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
     )
         requires
             self.pt_inv(),
-            self.pt_complete(),
             path.inv(),
             path.len() <= C::NR_LEVELS,
             path.len() == self.0.level(),
@@ -1458,15 +1452,15 @@ impl<C: PageTableConfig> PageTableOwner<C> {
             let i2 = self.view_rec_contains_choose(path, m2);
 
             if i1 == i2 {
-                self.pt_inv_unroll(i1);
+                self.pt_inv_unroll_present(i1);
                 PageTableOwner(self.0.children()[i1].unwrap()).lemma_view_rec_disjoint_vaddrs(
                     path.push_tail(i1),
                     m1,
                     m2,
                 );
             } else {
-                self.pt_inv_unroll(i1);
-                self.pt_inv_unroll(i2);
+                self.pt_inv_unroll_present(i1);
+                self.pt_inv_unroll_present(i2);
                 let child_ps = page_size::<C>((C::NR_LEVELS - path.len()) as PagingLevel);
                 PageTableOwner(self.0.children()[i1].unwrap()).lemma_view_rec_vaddr_range(
                     path.push_tail(i1),
@@ -1494,7 +1488,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
     pub proof fn lemma_view_rec_mapping_page_size(self, path: TreePath<NR_ENTRIES>)
         requires
             self.pt_inv(),
-            self.pt_complete(),
             path.len() <= C::NR_LEVELS,
             path.len() == self.0.level(),
             self.0.value().parent_level == (C::NR_LEVELS + 1 - self.0.level()) as PagingLevel,
@@ -1521,7 +1514,7 @@ impl<C: PageTableConfig> PageTableOwner<C> {
                         && PageTableOwner(self.0.children()[i].unwrap()).view_rec(
                         path.push_tail(i),
                     ).contains(m);
-                self.pt_inv_unroll(i);
+                self.pt_inv_unroll_present(i);
                 let child = self.0.children()[i].unwrap();
                 PageTableOwner(child).lemma_view_rec_mapping_page_size(path.push_tail(i));
             };
@@ -1556,7 +1549,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
     pub proof fn lemma_view_rec_mapping_inv(self, path: TreePath<NR_ENTRIES>)
         requires
             self.pt_inv(),
-            self.pt_complete(),
             path.inv(),
             path.len() <= C::NR_LEVELS,
             path.len() == self.0.level(),
@@ -1649,7 +1641,7 @@ impl<C: PageTableConfig> PageTableOwner<C> {
                         && PageTableOwner(self.0.children()[i].unwrap()).view_rec(
                         path.push_tail(i),
                     ).contains(m);
-                self.pt_inv_unroll(i);
+                self.pt_inv_unroll_present(i);
                 let child = self.0.children()[i].unwrap();
                 PageTableOwner(child).lemma_view_rec_mapping_inv(path.push_tail(i));
             };
@@ -1680,7 +1672,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
     pub proof fn lemma_view_rec_nr_children_zero_empty(self, path: TreePath<NR_ENTRIES>)
         requires
             self.pt_inv(),
-            self.pt_complete(),
             self.0.value().is_node(),
             crate::specs::mm::page_table::node::owners::count_present(self.0.value().node().ptes())
                 == 0,
@@ -1700,7 +1691,7 @@ impl<C: PageTableConfig> PageTableOwner<C> {
                         && PageTableOwner(self.0.children()[i]->0).view_rec(
                         path.push_tail(i),
                     ).contains(m);
-                self.pt_inv_unroll(i);
+                self.pt_inv_unroll_present(i);
                 // PTE `i` is absent — else `count_present(cp) >= 1`.
                 if cp[i].is_present() {
                     crate::specs::mm::page_table::node::owners::lemma_count_present_upto_present(

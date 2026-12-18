@@ -1075,7 +1075,6 @@ proof fn lemma_subtree_not_under<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
-        PageTableOwner(t).pt_complete(),
         t.value().path == path,
         path.inv(),
         t.subtree_satisfies(path, PageTableOwner::<C>::metaregion_sound_pred(regions)),
@@ -1102,7 +1101,7 @@ proof fn lemma_subtree_not_under<C: PageTableConfig>(
             not_under_pred::<C>(regions, prefix),
         ) by {
             if e.is_node() {
-                PageTableOwner(t).pt_inv_unroll(i);
+                PageTableOwner(t).pt_inv_unroll_present(i);
                 t.lemma_subtree_satisfies_unroll_once(path, f_sound, i);
                 path.lemma_push_tail_preserves_inv(i);
                 path.lemma_push_tail_len(i);
@@ -3740,7 +3739,6 @@ proof fn lemma_subtree_held_agree<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
-        PageTableOwner(t).pt_complete(),
         path.inv(),
         path.len() == t.level(),
         t.subtree_satisfies(path, node_held::<C>(c0)),
@@ -3771,7 +3769,7 @@ proof fn lemma_subtree_held_agree<C: PageTableConfig>(
             i,
         ).subtree_satisfies(path.push_tail(i), node_held::<C>(c1)) by {
             if e.is_node() {
-                PageTableOwner(t).pt_inv_unroll(i);
+                PageTableOwner(t).pt_inv_unroll_present(i);
             } else {
                 PageTableOwner(t).pt_inv_non_node(i);
             }
@@ -3812,7 +3810,6 @@ proof fn lemma_non_node_released<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
-        PageTableOwner(t).pt_complete(),
         !t.value().is_node(),
     ensures
         t.subtree_satisfies(path, node_released::<C>(cells)),
