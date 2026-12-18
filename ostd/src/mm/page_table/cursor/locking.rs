@@ -284,6 +284,13 @@ pub fn lock_range<'rcu, C: PageTableConfig>(
         let tracked node = locked_subtree.tracked_borrow_value().tracked_borrow_node();
         node.lemma_held_cell(*guards, cursor_own.cells);
         node.tracked_lemma_holds(cursor_own.cells.tracked_borrow(node.slot_vaddr()));
+        lemma_pt_complete_in_range_from_complete(
+            locked_subtree,
+            cur_node_va as int,
+            va.start as int,
+            va.end as int,
+            (INC_LEVELS - locked_subtree.level()) as nat,
+        );
     }
     #[verus_spec(with Tracked(&locked_subtree), Tracked(&mut cursor_own.cells), Tracked(guards), Tracked(regions))]
     dfs_acquire_lock(guard, &mut subtree_root, cur_node_va, va.clone());
@@ -531,6 +538,13 @@ pub fn unlock_range<'rcu, C: PageTableConfig>(cursor: &mut Cursor<'rcu, C>) {
         // The cursor holds the cells of the nodes in its range.
         let f_unlocked = CursorOwner::<'rcu, C>::node_unlocked(guards0, cursor.barrier_va);
         assert(gcont0.map_children(f_unlocked));
+        lemma_pt_complete_in_range_from_complete(
+            t,
+            cur_node_va as int,
+            cursor.barrier_va.start as int,
+            cursor.barrier_va.end as int,
+            (INC_LEVELS - t.level()) as nat,
+        );
         lemma_held_below_from_unlocked(
             t,
             path,
@@ -1402,6 +1416,157 @@ pub open spec fn dfs_held_below<C: PageTableConfig>(
     }
 }
 
+/// Every slot that the DFS over `[va_start, va_end)` visits is present: the
+/// completeness `dfs_acquire_lock` and `dfs_release_lock` need, shaped like
+/// [`dfs_held_below`]. Slots outside the range may have been lent out.
+pub open spec fn pt_complete_in_range<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+    depth: nat,
+) -> bool
+    decreases depth,
+{
+    depth > 0 && t.value().is_node() && t.value().node().level() > 1 ==> {
+        let ps = page_size::<C>(t.value().node().level()) as int;
+        forall|i: int|
+            #![trigger t.has_child(i)]
+            0 <= i < NR_ENTRIES && (va_start - node_va) / ps <= i < ceil_div(va_end - node_va, ps)
+                ==> {
+                let cva = node_va + i * ps;
+                &&& t.has_child(i)
+                &&& pt_complete_in_range(
+                    t.child(i),
+                    cva,
+                    if va_start < cva {
+                        cva
+                    } else {
+                        va_start
+                    },
+                    if va_end < cva + ps {
+                        va_end
+                    } else {
+                        cva + ps
+                    },
+                    (depth - 1) as nat,
+                )
+            }
+    }
+}
+
+/// A complete subtree is complete on any range.
+proof fn lemma_pt_complete_in_range_from_complete<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+    depth: nat,
+)
+    requires
+        PageTableOwner(t).pt_complete_at(depth),
+    ensures
+        pt_complete_in_range(t, node_va, va_start, va_end, depth),
+    decreases depth,
+{
+    if depth > 0 && t.value().is_node() && t.value().node().level() > 1 {
+        let ps = page_size::<C>(t.value().node().level()) as int;
+        assert forall|i: int|
+            #![trigger t.has_child(i)]
+            0 <= i < NR_ENTRIES && (va_start - node_va) / ps <= i < ceil_div(
+                va_end - node_va,
+                ps,
+            ) implies {
+            let cva = node_va + i * ps;
+            &&& t.has_child(i)
+            &&& pt_complete_in_range(
+                t.child(i),
+                cva,
+                if va_start < cva {
+                    cva
+                } else {
+                    va_start
+                },
+                if va_end < cva + ps {
+                    va_end
+                } else {
+                    cva + ps
+                },
+                (depth - 1) as nat,
+            )
+        } by {
+            let cva = node_va + i * ps;
+            assert(t.has_child(i));
+            lemma_pt_complete_in_range_from_complete(
+                t.child(i),
+                cva,
+                if va_start < cva {
+                    cva
+                } else {
+                    va_start
+                },
+                if va_end < cva + ps {
+                    va_end
+                } else {
+                    cva + ps
+                },
+                (depth - 1) as nat,
+            );
+        }
+    }
+}
+
+/// [`PageTableOwner::pt_inv_unroll`] for a slot the DFS visits, given only
+/// [`pt_complete_in_range`].
+proof fn lemma_pt_complete_in_range_unroll<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+    i: int,
+)
+    requires
+        PageTableOwner(t).pt_inv(),
+        pt_complete_in_range(t, node_va, va_start, va_end, (INC_LEVELS - t.level()) as nat),
+        t.value().is_node(),
+        t.value().node().level() > 1,
+        0 <= i < NR_ENTRIES,
+        (va_start - node_va) / (page_size::<C>(t.value().node().level()) as int) <= i < ceil_div(
+            va_end - node_va,
+            page_size::<C>(t.value().node().level()) as int,
+        ),
+    ensures
+        t.has_child(i),
+        PageTableOwner::<C>::pt_edge_at(t, i),
+        PageTableOwner(t.child(i)).pt_inv(),
+        ({
+            let ps = page_size::<C>(t.value().node().level()) as int;
+            let cva = node_va + i * ps;
+            pt_complete_in_range(
+                t.child(i),
+                cva,
+                if va_start < cva {
+                    cva
+                } else {
+                    va_start
+                },
+                if va_end < cva + ps {
+                    va_end
+                } else {
+                    cva + ps
+                },
+                (INC_LEVELS - t.child(i).level()) as nat,
+            )
+        }),
+{
+    assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(t.value(), t.level()));
+    assert(t.level() < INC_LEVELS - 1);
+    assert(t.has_child(i));
+    PageTableOwner(t).pt_inv_unroll_present(i);
+    assert(t.inv_children());
+    assert(t.child(i).level() == t.level() + 1);
+}
+
 /// [`dfs_held_below`] survives changing cells only below `prefix`, in a
 /// sound, path-correct subtree that is not below `prefix`.
 proof fn lemma_dfs_held_below_agree<C: PageTableConfig>(
@@ -1418,7 +1583,7 @@ proof fn lemma_dfs_held_below_agree<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
-        PageTableOwner(t).pt_complete(),
+        pt_complete_in_range(t, node_va, va_start, va_end, depth),
         path.inv(),
         path.len() == t.level(),
         dfs_held_below(t, c0, node_va, va_start, va_end, depth),
@@ -1461,7 +1626,8 @@ proof fn lemma_dfs_held_below_agree<C: PageTableConfig>(
             )
         } by {
             let cva = node_va + i * ps;
-            PageTableOwner(t).pt_inv_unroll(i);
+            assert(t.has_child(i));
+            PageTableOwner(t).pt_inv_unroll_present(i);
             t.lemma_subtree_satisfies_unroll_once(path, f_sound, i);
             t.lemma_subtree_satisfies_unroll_once(path, f_path, i);
             lemma_not_prefix_push_tail::<C>(prefix, path, i);
@@ -1628,7 +1794,13 @@ proof fn lemma_held_below_from_unlocked<'rcu, C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
-        PageTableOwner(t).pt_complete(),
+        pt_complete_in_range(
+            t,
+            node_va as int,
+            va_range.start as int,
+            va_range.end as int,
+            (INC_LEVELS - t.level()) as nat,
+        ),
         t.value().is_node(),
         t.value().path == path,
         path.inv(),
@@ -1687,7 +1859,13 @@ proof fn lemma_held_below_from_unlocked<'rcu, C: PageTableConfig>(
                 (depth - 1) as nat,
             )
         } by {
-            PageTableOwner(t).pt_inv_unroll(i);
+            lemma_pt_complete_in_range_unroll(
+                t,
+                node_va as int,
+                va_range.start as int,
+                va_range.end as int,
+                i,
+            );
             lemma_dfs_child_range::<C>(level, node_va, va_range, i);
             let c = t.child(i);
             let pi = path.push_tail(i);
@@ -1792,7 +1970,13 @@ proof fn lemma_guard_node_vaddr<'rcu, C: PageTableConfig>(owner: CursorOwner<'rc
         Tracked(regions): Tracked<&mut MetaRegionOwners>
     requires
         PageTableOwner(*subtree).pt_inv(),
-        PageTableOwner(*subtree).pt_complete(),
+        pt_complete_in_range(
+            *subtree,
+            cur_node_va as int,
+            va_range.start as int,
+            va_range.end as int,
+            (INC_LEVELS - subtree.level()) as nat,
+        ),
         PageTableOwner(*subtree).metaregion_sound(*old(regions)),
         subtree.value().is_node(),
         subtree.value().path.len() == subtree.level(),
@@ -1803,7 +1987,7 @@ proof fn lemma_guard_node_vaddr<'rcu, C: PageTableConfig>(owner: CursorOwner<'rc
         dfs_range_ok::<C>(subtree.value().node().level(), cur_node_va, va_range),
         // Borrowed (shared) entries only occur at the top level, and the range
         // stays clear of them.
-        forall|i: int| 0 <= i < NR_ENTRIES ==> !(#[trigger] subtree.child(i)).value().is_borrowed()
+        forall|i: int| 0 <= i < NR_ENTRIES && subtree.has_child(i) ==> !(#[trigger] subtree.child(i)).value().is_borrowed()
             || !(idx_range_spec::<C>(subtree.value().node().level(), cur_node_va, va_range.start, va_range.end).0 <= i
                 < idx_range_spec::<C>(subtree.value().node().level(), cur_node_va, va_range.start, va_range.end).1),
         old(regions).inv(),
@@ -1882,7 +2066,13 @@ fn dfs_acquire_lock<'rcu, C: PageTableConfig>(
             root == subtree.value(),
             root_addr == root.node().slot_vaddr(),
             PageTableOwner(*subtree).pt_inv(),
-            PageTableOwner(*subtree).pt_complete(),
+            pt_complete_in_range(
+                *subtree,
+                cur_node_va as int,
+                va_range.start as int,
+                va_range.end as int,
+                depth,
+            ),
             PageTableOwner(*subtree).metaregion_sound(*regions),
             subtree.subtree_satisfies(root.path, f_path),
             f_sound == PageTableOwner::<C>::metaregion_sound_pred(regions0),
@@ -1937,7 +2127,13 @@ fn dfs_acquire_lock<'rcu, C: PageTableConfig>(
     {
         let ghost regions_i = *regions;
         proof {
-            PageTableOwner(*subtree).pt_inv_unroll(i as int);
+            lemma_pt_complete_in_range_unroll(
+                *subtree,
+                cur_node_va as int,
+                va_range.start as int,
+                va_range.end as int,
+                i as int,
+            );
             subtree.lemma_subtree_satisfies_unroll_once(
                 root.path,
                 PageTableOwner::<C>::metaregion_sound_pred(*regions),
@@ -2051,10 +2247,10 @@ fn dfs_acquire_lock<'rcu, C: PageTableConfig>(
                         );
                     }
                     // Below the top level, no entry is borrowed.
-                    assert forall|j: int| 0 <= j < NR_ENTRIES implies !(#[trigger] child0.child(
-                        j,
-                    )).value().is_borrowed() by {
-                        PageTableOwner(child0).pt_inv_unroll(j);
+                    assert forall|j: int|
+                        0 <= j < NR_ENTRIES && child0.has_child(j) implies !(
+                        #[trigger] child0.child(j)).value().is_borrowed() by {
+                        PageTableOwner(child0).pt_inv_unroll_present(j);
                     }
                     assert(node_cell_ok(child0.value().node(), *cells));
                     assert(guards.cells_wf(*cells));
@@ -2133,7 +2329,7 @@ fn dfs_acquire_lock<'rcu, C: PageTableConfig>(
                     ).subtree_satisfies(root.path.push_tail(j), node_unguarded::<C>(*guards)) by {
                         subtree.lemma_subtree_satisfies_unroll_once(root.path, f_sound, j);
                         subtree.lemma_subtree_satisfies_unroll_once(root.path, f_path, j);
-                        PageTableOwner(*subtree).pt_inv_unroll(j);
+                        PageTableOwner(*subtree).pt_inv_unroll_present(j);
                         root.path.lemma_push_tail_preserves_inv(j);
                         root.path.lemma_push_tail_len(i as int);
                         root.path.lemma_push_tail_len(j);
@@ -2448,7 +2644,7 @@ proof fn lemma_cell_child_key<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
-        PageTableOwner(t).pt_complete(),
+        t.has_child(i),
         t.value().metaregion_sound(regions),
         t.value().is_node(),
         t.value().node().holds(cell),
@@ -2462,7 +2658,7 @@ proof fn lemma_cell_child_key<C: PageTableConfig>(
             None::<Paddr>
         },
 {
-    PageTableOwner(t).pt_inv_unroll(i);
+    PageTableOwner(t).pt_inv_unroll_present(i);
     let node = t.value().node();
     reveal(PageTablePageMeta::lock_consts_wf);
     assert(cell.value().pte_auth@[i] == node.pte_view@[i]);
@@ -2481,7 +2677,6 @@ proof fn lemma_locked_cells_wf<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
-        PageTableOwner(t).pt_complete(),
         PageTableOwner(t).metaregion_sound(regions),
         t.value().is_node(),
         node_cell_ok(t.value().node(), cells),
@@ -2527,7 +2722,7 @@ proof fn lemma_locked_cells_wf<C: PageTableConfig>(
         &&& lt.value().has_edge(i)
         &&& lt.child(i).value().auth() == lt.value().auth()
     } by {
-        PageTableOwner(t).pt_inv_unroll(i);
+        PageTableOwner(t).pt_inv_unroll_present(i);
         t.lemma_subtree_satisfies_unroll_once(
             t.value().path,
             PageTableOwner::<C>::metaregion_sound_pred(regions),
@@ -2543,7 +2738,7 @@ proof fn lemma_locked_cells_wf<C: PageTableConfig>(
         assert forall|i: int| 0 <= i < NR_ENTRIES implies !(
         #[trigger] lt.children()[i] is Some) by {
             if lt.has_child(i) {
-                PageTableOwner(t).pt_inv_unroll(i);
+                PageTableOwner(t).pt_inv_unroll_present(i);
                 assert(t.child(i).value().node().inv());
             }
         }
@@ -2565,14 +2760,14 @@ proof fn lemma_locked_cells_complete<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
-        PageTableOwner(t).pt_complete(),
+        pt_complete_in_range(t, node_va, va_start, va_end, (INC_LEVELS - t.level()) as nat),
         PageTableOwner(t).metaregion_sound(regions),
         t.value().is_node(),
         node_cell_ok(t.value().node(), cells),
         depth == t.value().node().level(),
         dfs_locked_below(t, cells, node_va, va_start, va_end, (INC_LEVELS - t.level()) as nat),
         forall|i: int|
-            0 <= i < NR_ENTRIES ==> !(#[trigger] t.child(i)).value().is_borrowed() || !((va_start
+            0 <= i < NR_ENTRIES && t.has_child(i) ==> !(#[trigger] t.child(i)).value().is_borrowed() || !((va_start
                 - node_va) / (page_size::<C>(t.value().node().level()) as int) <= i < ceil_div(
                 va_end - node_va,
                 page_size::<C>(t.value().node().level()) as int,
@@ -2621,7 +2816,7 @@ proof fn lemma_locked_cells_complete<C: PageTableConfig>(
                 (depth - 1) as nat,
             )
         } by {
-            PageTableOwner(t).pt_inv_unroll(i);
+            lemma_pt_complete_in_range_unroll(t, node_va, va_start, va_end, i);
             t.lemma_subtree_satisfies_unroll_once(
                 t.value().path,
                 PageTableOwner::<C>::metaregion_sound_pred(regions),
@@ -2633,10 +2828,22 @@ proof fn lemma_locked_cells_complete<C: PageTableConfig>(
                 let cva = node_va + i * ps;
                 assert(c.value().node().inv());
                 assert(node_cell_ok(c.value().node(), cells));
-                assert forall|j: int| 0 <= j < NR_ENTRIES implies !(#[trigger] c.child(
+                let cs = if va_start < cva {
+                    cva
+                } else {
+                    va_start
+                };
+                let ce = if va_end < cva + ps {
+                    va_end
+                } else {
+                    cva + ps
+                };
+                let cps = page_size::<C>(c.value().node().level()) as int;
+                assert forall|j: int|
+                    0 <= j < NR_ENTRIES && c.has_child(j) implies !(#[trigger] c.child(
                     j,
-                )).value().is_borrowed() by {
-                    PageTableOwner(c).pt_inv_unroll(j);
+                )).value().is_borrowed() || !((cs - cva) / cps <= j < ceil_div(ce - cva, cps)) by {
+                    PageTableOwner(c).pt_inv_unroll_present(j);
                 }
                 lemma_locked_cells_complete(
                     c,
@@ -2696,7 +2903,13 @@ proof fn lemma_dfs_locked_flat<C: PageTableConfig>(
 )
     requires
         PageTableOwner(t).pt_inv(),
-        PageTableOwner(t).pt_complete(),
+        pt_complete_in_range(
+            t,
+            node_va as int,
+            va_range.start as int,
+            va_range.end as int,
+            (INC_LEVELS - t.level()) as nat,
+        ),
         PageTableOwner(t).metaregion_sound(regions),
         t.value().is_node(),
         dfs_range_ok::<C>(t.value().node().level(), node_va, va_range),
@@ -2709,7 +2922,7 @@ proof fn lemma_dfs_locked_flat<C: PageTableConfig>(
             (INC_LEVELS - t.level()) as nat,
         ),
         forall|i: int|
-            0 <= i < NR_ENTRIES ==> !(#[trigger] t.child(i)).value().is_borrowed() || !(
+            0 <= i < NR_ENTRIES && t.has_child(i) ==> !(#[trigger] t.child(i)).value().is_borrowed() || !(
             idx_range_spec::<C>(t.value().node().level(), node_va, va_range.start, va_range.end).0
                 <= i < idx_range_spec::<C>(
                 t.value().node().level(),
@@ -2788,7 +3001,13 @@ pub open spec fn children_no_guard<C: PageTableConfig>(t: OwnerSubtree<C>, guard
         Tracked(obl): Tracked<DropObligation<usize>>
     requires
         PageTableOwner(*subtree).pt_inv(),
-        PageTableOwner(*subtree).pt_complete(),
+        pt_complete_in_range(
+            *subtree,
+            cur_node_va as int,
+            va_range.start as int,
+            va_range.end as int,
+            (INC_LEVELS - subtree.level()) as nat,
+        ),
         PageTableOwner(*subtree).metaregion_sound(*old(regions)),
         subtree.value().is_node(),
         subtree.value().path.len() == subtree.level(),
@@ -2800,7 +3019,7 @@ pub open spec fn children_no_guard<C: PageTableConfig>(t: OwnerSubtree<C>, guard
         dfs_range_ok::<C>(subtree.value().node().level(), cur_node_va, va_range),
         // Borrowed (shared) entries only occur at the top level, and the range
         // stays clear of them.
-        forall|i: int| 0 <= i < NR_ENTRIES ==> !(#[trigger] subtree.child(i)).value().is_borrowed()
+        forall|i: int| 0 <= i < NR_ENTRIES && subtree.has_child(i) ==> !(#[trigger] subtree.child(i)).value().is_borrowed()
             || !(idx_range_spec::<C>(subtree.value().node().level(), cur_node_va, va_range.start, va_range.end).0 <= i
                 < idx_range_spec::<C>(subtree.value().node().level(), cur_node_va, va_range.start, va_range.end).1),
         dfs_held_below(
@@ -2894,7 +3113,13 @@ unsafe fn dfs_release_lock<'rcu, C: PageTableConfig>(
                 root == subtree.value(),
                 root_addr == root.node().slot_vaddr(),
                 PageTableOwner(*subtree).pt_inv(),
-                PageTableOwner(*subtree).pt_complete(),
+                pt_complete_in_range(
+                    *subtree,
+                    cur_node_va as int,
+                    va_range.start as int,
+                    va_range.end as int,
+                    (INC_LEVELS - subtree.level()) as nat,
+                ),
                 PageTableOwner(*subtree).metaregion_sound(*regions),
                 subtree.subtree_satisfies(root.path, f_path),
                 f_sound0 == PageTableOwner::<C>::metaregion_sound_pred(regions0),
@@ -2966,7 +3191,13 @@ unsafe fn dfs_release_lock<'rcu, C: PageTableConfig>(
             i = i - 1;
             let ghost regions_i = *regions;
             proof {
-                PageTableOwner(*subtree).pt_inv_unroll(i as int);
+                lemma_pt_complete_in_range_unroll(
+                    *subtree,
+                    cur_node_va as int,
+                    va_range.start as int,
+                    va_range.end as int,
+                    i as int,
+                );
                 subtree.lemma_subtree_satisfies_unroll_once(
                     root.path,
                     PageTableOwner::<C>::metaregion_sound_pred(*regions),
@@ -3056,10 +3287,10 @@ unsafe fn dfs_release_lock<'rcu, C: PageTableConfig>(
                             assert(node_no_guard::<C>(*guards) == node_no_guard::<C>(guards0));
                         }
                         // Below the top level, no entry is borrowed.
-                        assert forall|j: int| 0 <= j < NR_ENTRIES implies !(#[trigger] child0.child(
-                            j,
-                        )).value().is_borrowed() by {
-                            PageTableOwner(child0).pt_inv_unroll(j);
+                        assert forall|j: int|
+                            0 <= j < NR_ENTRIES && child0.has_child(j) implies !(
+                            #[trigger] child0.child(j)).value().is_borrowed() by {
+                            PageTableOwner(child0).pt_inv_unroll_present(j);
                         }
                     }
                     let child_node_va = cur_node_va + i * page_size::<C>(cur_level);
@@ -3148,7 +3379,7 @@ unsafe fn dfs_release_lock<'rcu, C: PageTableConfig>(
                             )
                         } by {
                             let cva = cur_node_va + j * ps;
-                            PageTableOwner(*subtree).pt_inv_unroll(j);
+                            PageTableOwner(*subtree).pt_inv_unroll_present(j);
                             subtree.lemma_subtree_satisfies_unroll_once(root.path, f_sound0, j);
                             subtree.lemma_subtree_satisfies_unroll_once(root.path, f_path, j);
                             root.path.lemma_push_tail_preserves_inv(j);

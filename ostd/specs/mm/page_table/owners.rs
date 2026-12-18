@@ -19,6 +19,7 @@ use vstd_extra::{
     prelude::TreeNodeValue,
 };
 
+use crate::specs::mm::page_table::arena_tree::Scope;
 use crate::specs::{
     arch::*,
     mm::{
@@ -100,7 +101,7 @@ pub open spec fn va_overlaps<C: PageTableConfig>(
 pub open spec fn va_scope<C: PageTableConfig>(
     va_start: int,
     va_end: int,
-) -> crate::specs::mm::page_table::arena_tree::Scope {
+) -> Scope {
     |path: TreePath<NR_ENTRIES>| va_overlaps::<C>(va_start, va_end, path)
 }
 
@@ -787,6 +788,105 @@ impl<C: PageTableConfig> PageTableOwner<C> {
         assert(self.0.level() < INC_LEVELS - 1);
         assert(self.0.has_child(i));
         assert(self.0.child(i).level() == self.0.level() + 1);
+    }
+
+    /// [`Self::pt_complete_at`] restricted to `scope`: every slot of a node
+    /// below `self` whose path is in `scope` is present. Slots outside `scope`
+    /// may have been lent out.
+    ///
+    /// A slot's path is read from the node's own `path` field, which
+    /// [`Self::pt_inv`] ties to the slot's position in the tree.
+    pub open spec fn pt_complete_on_at(self, scope: Scope, depth: nat) -> bool
+        decreases depth,
+    {
+        if depth == 0 {
+            true
+        } else if self.0.value().is_node() {
+            forall|i: int|
+                #![trigger self.0.has_child(i)]
+                0 <= i < NR_ENTRIES && scope(self.0.value().path.push_tail(i)) ==> self.0.has_child(
+                    i,
+                ) && PageTableOwner(self.0.child(i)).pt_complete_on_at(scope, (depth - 1) as nat)
+        } else {
+            true
+        }
+    }
+
+    /// [`Self::pt_complete_on_at`] over this subtree.
+    pub open spec fn pt_complete_on(self, scope: Scope) -> bool {
+        self.pt_complete_on_at(scope, (INC_LEVELS - self.0.level()) as nat)
+    }
+
+    /// Being complete everywhere is being complete in any scope.
+    pub proof fn lemma_pt_complete_on_at_weaken(self, scope: Scope, depth: nat)
+        requires
+            self.pt_complete_at(depth),
+        ensures
+            self.pt_complete_on_at(scope, depth),
+        decreases depth,
+    {
+        if depth > 0 && self.0.value().is_node() {
+            assert forall|i: int|
+                #![trigger self.0.has_child(i)]
+                0 <= i < NR_ENTRIES && scope(
+                    self.0.value().path.push_tail(i),
+                ) implies self.0.has_child(i) && PageTableOwner(
+                self.0.child(i),
+            ).pt_complete_on_at(scope, (depth - 1) as nat) by {
+                assert(self.0.has_child(i));
+                PageTableOwner(self.0.child(i)).lemma_pt_complete_on_at_weaken(
+                    scope,
+                    (depth - 1) as nat,
+                );
+            }
+        }
+    }
+
+    /// [`Self::lemma_pt_complete_on_at_weaken`] over this subtree.
+    pub proof fn lemma_pt_complete_on_weaken(self, scope: Scope)
+        requires
+            self.pt_complete(),
+        ensures
+            self.pt_complete_on(scope),
+    {
+        self.lemma_pt_complete_on_at_weaken(scope, (INC_LEVELS - self.0.level()) as nat);
+    }
+
+    /// A non-node subtree is complete in any scope.
+    pub proof fn lemma_non_node_pt_complete_on_at(self, scope: Scope, depth: nat)
+        requires
+            !self.0.value().is_node(),
+        ensures
+            self.pt_complete_on_at(scope, depth),
+    {
+    }
+
+    /// [`Self::pt_inv_unroll`] for a slot in `scope`, given only
+    /// completeness on `scope`.
+    #[verifier::spinoff_prover]
+    pub proof fn pt_inv_unroll_in_scope(self, scope: Scope, i: int)
+        requires
+            self.pt_inv(),
+            self.pt_complete_on(scope),
+            self.0.value().is_node(),
+            0 <= i < NR_ENTRIES,
+            scope(self.0.value().path.push_tail(i)),
+        ensures
+            self.0.has_child(i),
+            Self::pt_edge_at(self.0, i),
+            PageTableOwner(self.0.child(i)).pt_inv(),
+            PageTableOwner(self.0.child(i)).pt_complete_on(scope),
+    {
+        reveal(PageTableOwner::pt_inv_at_depth);
+        assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(
+            self.0.value(),
+            self.0.level(),
+        ));
+        assert(self.0.inv_children());
+        assert(self.0.level() < INC_LEVELS - 1);
+        assert(self.0.has_child(i));
+        assert(self.0.child(i).level() == self.0.level() + 1);
+        self.pt_inv_unroll_present(i);
     }
 
     /// Hands the subtree at slot `i` to another holder.
