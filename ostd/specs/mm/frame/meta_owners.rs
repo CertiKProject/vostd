@@ -130,10 +130,8 @@ pub ghost struct PtLockConsts {
     ///
     /// Public, because a parent that locks a child must be able to tell that
     /// the child answers to the same authority as its own tickets: that is
-    /// what [`tree_wf`] requires of a grafted child, and there is no local
-    /// witness for it.
-    ///
-    /// [`tree_wf`]: crate::specs::mm::page_table::arena_tree::tree_wf
+    /// what the held-tree property (`locking::held_wf`) requires of a grafted
+    /// child, and there is no local witness for it.
     pub parentage_auth: Loc,
     /// The paging level of the node.
     pub pt_level: PagingLevel,
