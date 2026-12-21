@@ -591,9 +591,9 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                         query_idx);
                     }
                     let tracked raw_permission = {
-                        let tracked payload = query_cell.tracked_borrow_mut_value();
-                        if payload.frame_perms.contains_key(query_idx) {
-                            Some(payload.frame_perms.tracked_remove(query_idx))
+                        let tracked frame_perms = query_cell.tracked_borrow_mut_frame_perms();
+                        if frame_perms.contains_key(query_idx) {
+                            Some(frame_perms.tracked_remove(query_idx))
                         } else {
                             None
                         }
@@ -651,14 +651,15 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                     proof {
                         let ghost query_cell1 = query_cell;
                         {
-                            let tracked payload = query_cell.tracked_borrow_mut_value();
+                            let tracked frame_perms =
+                                query_cell.tracked_borrow_mut_frame_perms();
                             if restored_permission is Some {
-                                payload.frame_perms.tracked_insert(
+                                frame_perms.tracked_insert(
                                     query_idx,
                                     restored_permission.tracked_unwrap(),
                                 );
                             }
-                            assert(payload.frame_perms =~= query_cell0.value().frame_perms);
+                            assert(*frame_perms =~= query_cell0.value().frame_perms);
                         }
                         query_cell0.lemma_with_value(query_cell1.value(), query_cell.value());
                         assert(query_cell.value() == query_cell0.value());

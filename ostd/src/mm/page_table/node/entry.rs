@@ -413,7 +413,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                 parent_owner.lemma_nr_children_absent_slot_bound(*parent_cell, self.idx);
             }
             nr_children.write(
-                Tracked(&mut parent_cell.tracked_borrow_mut_value().meta.nr_children),
+                Tracked(parent_cell.tracked_borrow_mut_nr_children()),
                 _tmp + 1,
             );
         } else if !old_child.is_none() && new_child.is_none() {
@@ -429,7 +429,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                 parent_owner.nr_children_present_slot_bound(*parent_cell, self.idx);
             }
             nr_children.write(
-                Tracked(&mut parent_cell.tracked_borrow_mut_value().meta.nr_children),
+                Tracked(parent_cell.tracked_borrow_mut_nr_children()),
                 _tmp - 1,
             );
         }
@@ -798,7 +798,7 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
                 Tracked(&parent_cell.tracked_borrow_value().meta.nr_children),
             );
             nr_children.write(
-                Tracked(&mut parent_cell.tracked_borrow_mut_value().meta.nr_children),
+                Tracked(parent_cell.tracked_borrow_mut_nr_children()),
                 _tmp + 1,
             );
 
@@ -1902,7 +1902,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
                 parent_owner.lemma_nr_children_absent_slot_bound(*parent_cell, idx);
             }
             nr_children.write(
-                Tracked(&mut parent_cell.tracked_borrow_mut_value().meta.nr_children),
+                Tracked(parent_cell.tracked_borrow_mut_nr_children()),
                 _tmp + 1,
             );
         } else if !old_child.is_none() && new_child.is_none() {
@@ -1918,7 +1918,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
                 parent_owner.nr_children_present_slot_bound(*parent_cell, idx);
             }
             nr_children.write(
-                Tracked(&mut parent_cell.tracked_borrow_mut_value().meta.nr_children),
+                Tracked(parent_cell.tracked_borrow_mut_nr_children()),
                 _tmp - 1,
             );
         }
@@ -2273,7 +2273,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             Tracked(&parent_cell.tracked_borrow_value().meta.nr_children),
         );
         nr_children.write(
-            Tracked(&mut parent_cell.tracked_borrow_mut_value().meta.nr_children),
+            Tracked(parent_cell.tracked_borrow_mut_nr_children()),
             old_nr_children + 1,
         );
 
@@ -2409,7 +2409,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
             parent_owner.lemma_nr_children_absent_slot_bound(*parent_cell, idx);
         }
         nr_children.write(
-            Tracked(&mut parent_cell.tracked_borrow_mut_value().meta.nr_children),
+            Tracked(parent_cell.tracked_borrow_mut_nr_children()),
             old_nr_children + 1,
         );
 

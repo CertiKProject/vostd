@@ -26,7 +26,6 @@ use core::{marker::PhantomData, ops::Range, sync::atomic::Ordering};
 
 use align_ext::AlignExt;
 
-use crate::specs::mm::page_table::arena_tree::{bundles_wf, bundles_wf_at};
 use crate::{
     mm::{
         Vaddr, nr_subpage_per_huge, paddr_to_vaddr,
@@ -1956,8 +1955,8 @@ proof fn lemma_guard_node_vaddr<'rcu, C: PageTableConfig>(owner: CursorOwner<'rc
 /// ## Postconditions
 /// - Every page-table node below the root that overlaps the range has its lock
 ///   cell in `cells` ([`dfs_locked_below`]); the cells come from the nodes'
-///   locks. Together they form a [`flat_tree`] tree, complete over the range
-///   ([`dfs_locked_flat`]).
+///   locks. Together with the owner tree they form a well-formed held tree,
+///   complete over the range ([`dfs_held_wf`]).
 /// - Only cells of nodes in the subtree are added, and they are recorded as
 ///   held. The child guards are forgotten, so `guards.guards` is unchanged.
 /// - The page table tree itself is unchanged: it does not hold the cells.
@@ -2001,7 +2000,7 @@ proof fn lemma_guard_node_vaddr<'rcu, C: PageTableConfig>(owner: CursorOwner<'rc
             va_range.end as int,
             (INC_LEVELS - subtree.level()) as nat,
         ),
-        dfs_locked_flat(*subtree, *final(cells), cur_node_va, va_range),
+        dfs_held_wf(*subtree, *final(cells), cur_node_va, va_range),
         cells_extend(*old(cells), *final(cells)),
         forall|a: usize|
             #[trigger] final(cells).contains_key(a) && !old(cells).contains_key(a) ==> addr_under::<C>(
@@ -2040,7 +2039,7 @@ fn dfs_acquire_lock<'rcu, C: PageTableConfig>(
     };
     if cur_level == 1 {
         proof {
-            lemma_dfs_locked_flat(*subtree, *cells, *regions, cur_node_va, va_range);
+            lemma_dfs_held_wf(*subtree, *cells, *regions, cur_node_va, va_range);
         }
         return;
     }
@@ -2426,7 +2425,7 @@ fn dfs_acquire_lock<'rcu, C: PageTableConfig>(
         }
     }
     proof {
-        lemma_dfs_locked_flat(*subtree, *cells, *regions, cur_node_va, va_range);
+        lemma_dfs_held_wf(*subtree, *cells, *regions, cur_node_va, va_range);
     }
 }
 
@@ -2534,55 +2533,64 @@ proof fn lemma_dfs_unlocked_below_shrink<C: PageTableConfig>(
     }
 }
 
-/// A subtree of held page table lock bundles, as a ghost tree.
-///
-/// [`PtHeldTree`]: crate::specs::mm::page_table::arena_tree::PtHeldTree
-pub type PtLockedTree = crate::specs::mm::page_table::arena_tree::PtHeldTree;
 
-/// The lock cells in `cells` of the nodes of `t`, assembled into a tree: the
-/// root node's cell and, below it, the cells of the locked page-table nodes
-/// reachable from the root through locked nodes. A node at paging level
-/// `level` is at flat-tree level `NR_LEVELS - level`; `depth` is the root's
-/// paging level.
-pub open spec fn locked_cells_at<C: PageTableConfig>(
+
+
+/// The held-tree property, on the cursor's own state: the owner tree plus the
+/// flat arena of cells it holds, with no assembled tree in between.
+///
+/// A node is "grafted" when the owner has the child, it is a page table node,
+/// and this thread holds its cell. The per-node obligations ([`PtBundle::inv_bundle`], [`tickets_match`],
+/// [`tickets_complete`], [`tickets_from`]) all come from [`node_cell_ok`]
+/// already, so what is left to say is about the *edges*: a grafted child's slot
+/// holds its ticket, and parent and child answer to one parentage authority.
+/// That is what makes the subtree a holder actually has a tree.
+///
+/// [`PtBundle::inv_bundle`]: crate::specs::mm::page_table::arena_tree::PtBundle::inv_bundle
+/// [`tickets_match`]: crate::specs::mm::page_table::arena_tree::tickets_match
+/// [`tickets_complete`]: crate::specs::mm::page_table::arena_tree::tickets_complete
+/// [`tickets_from`]: crate::specs::mm::page_table::arena_tree::tickets_from
+pub open spec fn held_grafted<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    cells: Map<usize, PtLockCell>,
+    i: int,
+) -> bool {
+    &&& t.has_child(i)
+    &&& t.child(i).value().is_node()
+    &&& node_cell_ok(t.child(i).value().node(), cells)
+}
+
+pub open spec fn held_wf_at<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     cells: Map<usize, PtLockCell>,
     depth: nat,
-) -> PtLockedTree
+) -> bool
     decreases depth,
 {
-    PtLockedTree::new(
-        cells[t.value().node().slot_vaddr()],
-        (NR_LEVELS - t.value().node().level()) as nat,
-        Seq::new(
-            NR_ENTRIES as nat,
-            |i: int|
-                if depth > 0 && t.has_child(i) && t.child(i).value().is_node() && node_cell_ok(
-                    t.child(i).value().node(),
-                    cells,
-                ) {
-                    Some(locked_cells_at(t.child(i), cells, (depth - 1) as nat))
-                } else {
-                    None
-                },
-        ),
-    )
+    &&& node_cell_ok(t.value().node(), cells)
+    &&& depth > 0 ==> forall|i: int|
+        #![trigger t.has_child(i)]
+        0 <= i < NR_ENTRIES && held_grafted(t, cells, i) ==> {
+            &&& cells[t.value().node().slot_vaddr()].has_edge(i)
+            &&& cells[t.child(i).value().node().slot_vaddr()].auth() == cells[t.value().node().slot_vaddr()].auth()
+            &&& held_wf_at(t.child(i), cells, (depth - 1) as nat)
+        }
 }
 
-/// [`locked_cells_at`] for a node subtree.
-pub open spec fn locked_cells<C: PageTableConfig>(
+/// [`held_wf_at`] over a node subtree.
+pub open spec fn held_wf<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     cells: Map<usize, PtLockCell>,
-) -> PtLockedTree {
-    locked_cells_at(t, cells, t.value().node().level() as nat)
+) -> bool {
+    held_wf_at(t, cells, t.value().node().level() as nat)
 }
 
-/// In `t`, every child slot whose range overlaps `[va_start, va_end)` has been
-/// grafted exactly when the PTE model points to a child node: the holder has
-/// all of the range below the root. The flat-tree counterpart of
-/// [`dfs_locked_below`], with the same clipped ranges.
-pub open spec fn locked_complete_in_range<C: PageTableConfig>(
-    t: PtLockedTree,
+/// Within the range, the holder has grafted a child exactly where the PTE
+/// model points at one, so it holds all of the range below the root. The
+/// counterpart of [`dfs_locked_below`], stated on the cursor's own state.
+pub open spec fn held_complete_in_range<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    cells: Map<usize, PtLockCell>,
     node_va: int,
     va_start: int,
     va_end: int,
@@ -2590,16 +2598,18 @@ pub open spec fn locked_complete_in_range<C: PageTableConfig>(
 ) -> bool
     decreases depth,
 {
-    depth > 0 && t.value().value().pt_level > 1 ==> {
-        let ps = page_size::<C>(t.value().value().pt_level) as int;
+    depth > 0 && t.value().is_node() && t.value().node().level() > 1 ==> {
+        let ps = page_size::<C>(t.value().node().level()) as int;
         forall|i: int|
-            #![trigger t.children()[i]]
+            #![trigger t.child(i)]
             0 <= i < NR_ENTRIES && (va_start - node_va) / ps <= i < ceil_div(va_end - node_va, ps)
                 ==> {
                 let cva = node_va + i * ps;
-                &&& (t.value().value().child_key(i) is Some <==> t.has_child(i))
-                &&& t.has_child(i) ==> locked_complete_in_range::<C>(
+                &&& (cells[t.value().node().slot_vaddr()].value().child_key(i) is Some
+                    <==> held_grafted(t, cells, i))
+                &&& held_grafted(t, cells, i) ==> held_complete_in_range::<C>(
                     t.child(i),
+                    cells,
                     cva,
                     if va_start < cva {
                         cva
@@ -2616,6 +2626,7 @@ pub open spec fn locked_complete_in_range<C: PageTableConfig>(
             }
     }
 }
+
 
 /// The key of a node's lock cell is the node's physical address.
 proof fn lemma_cell_key<C: PageTableConfig>(
@@ -2667,9 +2678,12 @@ proof fn lemma_cell_child_key<C: PageTableConfig>(
     }
 }
 
-/// The lock cells of a node subtree that are in `cells` form a well-formed
-/// flat tree.
-proof fn lemma_locked_cells_wf<C: PageTableConfig>(
+/// The cursor's own state is a well-formed held tree: every node it holds has
+/// its cell, and every grafted edge is ticketed under one authority.
+///
+/// Proved over the owner tree and the cells it holds, with no assembled tree
+/// in between.
+pub proof fn lemma_held_wf<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     cells: Map<usize, PtLockCell>,
     regions: MetaRegionOwners,
@@ -2682,45 +2696,21 @@ proof fn lemma_locked_cells_wf<C: PageTableConfig>(
         node_cell_ok(t.value().node(), cells),
         depth == t.value().node().level(),
     ensures
-        locked_cells_at(t, cells, depth).inv(),
-        bundles_wf_at(locked_cells_at(t, cells, depth), depth),
-        // The ticketed form: every grafted child's slot really does hold its
-        // edge. This is what the parentage tickets were for.
-        crate::specs::mm::page_table::arena_tree::tree_wf_at(
-            locked_cells_at(t, cells, depth),
-            depth,
-        ),
+        held_wf_at(t, cells, depth),
     decreases depth,
 {
-    let lt = locked_cells_at(t, cells, depth);
     let node = t.value().node();
     let cell = cells[node.slot_vaddr()];
-    let lvl = (NR_LEVELS - node.level()) as nat;
     assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(t.value(), t.level()));
     assert(t.value().metaregion_sound(regions));
     reveal(PageTablePageMeta::lock_consts_wf);
-    assert(lt.value() == cell);
     node.lemma_holds_inv_bundle(cell);
-    reveal(PageTablePageMeta::lock_consts_wf);
-    assert(lt.level() == lvl);
-    assert(lt.value().inv_bundle());
     assert forall|i: int|
-        #![trigger lt.children()[i]]
-        0 <= i < NR_ENTRIES && lt.has_child(i) implies {
-        &&& t.has_child(i)
-        &&& lt.child(i) == locked_cells_at(t.child(i), cells, (depth - 1) as nat)
-        &&& lt.child(i).level() == lvl + 1
-        &&& lt.child(i).inv()
-        &&& bundles_wf_at(lt.child(i), (depth - 1) as nat)
-        &&& crate::specs::mm::page_table::arena_tree::tree_wf_at(
-            lt.child(i),
-            (depth - 1) as nat,
-        )
-        &&& lt.value().value().child_key(i) == Some(lt.child(i).value().key())
-        // The slot owns this child's counted token, so by `tickets_complete`
-        // it holds its ticket -- the edge is really there.
-        &&& lt.value().has_edge(i)
-        &&& lt.child(i).value().auth() == lt.value().auth()
+        #![trigger t.has_child(i)]
+        0 <= i < NR_ENTRIES && held_grafted(t, cells, i) implies {
+        &&& cell.has_edge(i)
+        &&& cells[t.child(i).value().node().slot_vaddr()].auth() == cell.auth()
+        &&& held_wf_at(t.child(i), cells, (depth - 1) as nat)
     } by {
         PageTableOwner(t).pt_inv_unroll_present(i);
         t.lemma_subtree_satisfies_unroll_once(
@@ -2732,24 +2722,12 @@ proof fn lemma_locked_cells_wf<C: PageTableConfig>(
         assert(c.value().node().inv());
         lemma_cell_child_key(t, cell, regions, i);
         lemma_cell_key(c.value(), cells[c.value().node().slot_vaddr()], regions);
-        lemma_locked_cells_wf(c, cells, regions, (depth - 1) as nat);
+        lemma_held_wf(c, cells, regions, (depth - 1) as nat);
     }
-    if node.level() == 1 {
-        assert forall|i: int| 0 <= i < NR_ENTRIES implies !(
-        #[trigger] lt.children()[i] is Some) by {
-            if lt.has_child(i) {
-                PageTableOwner(t).pt_inv_unroll_present(i);
-                assert(t.child(i).value().node().inv());
-            }
-        }
-    }
-    assert(lt.inv_children());
-    assert(lt.inv());
 }
 
-/// The lock cells of a node subtree in which [`dfs_acquire_lock`] has locked a
-/// range form a flat tree that is complete over the range.
-proof fn lemma_locked_cells_complete<C: PageTableConfig>(
+/// The cursor holds all of its range.
+pub proof fn lemma_held_complete<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     cells: Map<usize, PtLockCell>,
     regions: MetaRegionOwners,
@@ -2773,35 +2751,30 @@ proof fn lemma_locked_cells_complete<C: PageTableConfig>(
                 page_size::<C>(t.value().node().level()) as int,
             )),
     ensures
-        locked_complete_in_range::<C>(
-            locked_cells_at(t, cells, depth),
-            node_va,
-            va_start,
-            va_end,
-            depth,
-        ),
+        held_complete_in_range::<C>(t, cells, node_va, va_start, va_end, depth),
     decreases depth,
 {
-    let lt = locked_cells_at(t, cells, depth);
     let node = t.value().node();
     let cell = cells[node.slot_vaddr()];
     assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(t.value(), t.level()));
     assert(t.value().metaregion_sound(regions));
     reveal(PageTablePageMeta::lock_consts_wf);
-    assert(lt.value() == cell);
+    assert(depth > 0);
+    assert(held_complete_in_range::<C>(t, cells, node_va, va_start, va_end, depth)) by {
+    reveal_with_fuel(held_complete_in_range, 2);
     if node.level() > 1 {
         let ps = page_size::<C>(node.level()) as int;
-        assert(lt.value().value().pt_level == node.level());
         assert forall|i: int|
-            #![trigger lt.children()[i]]
+            #![trigger t.child(i)]
             0 <= i < NR_ENTRIES && (va_start - node_va) / ps <= i < ceil_div(
                 va_end - node_va,
                 ps,
             ) implies {
             let cva = node_va + i * ps;
-            &&& (lt.value().value().child_key(i) is Some <==> lt.has_child(i))
-            &&& lt.has_child(i) ==> locked_complete_in_range::<C>(
-                lt.child(i),
+            &&& (cell.value().child_key(i) is Some <==> held_grafted(t, cells, i))
+            &&& held_grafted(t, cells, i) ==> held_complete_in_range::<C>(
+                t.child(i),
+                cells,
                 cva,
                 if va_start < cva {
                     cva
@@ -2845,7 +2818,7 @@ proof fn lemma_locked_cells_complete<C: PageTableConfig>(
                 )).value().is_borrowed() || !((cs - cva) / cps <= j < ceil_div(ce - cva, cps)) by {
                     PageTableOwner(c).pt_inv_unroll_present(j);
                 }
-                lemma_locked_cells_complete(
+                lemma_held_complete(
                     c,
                     cells,
                     regions,
@@ -2865,27 +2838,25 @@ proof fn lemma_locked_cells_complete<C: PageTableConfig>(
             }
         }
     }
+    }
 }
 
-/// [`dfs_acquire_lock`]'s postcondition, restated as a [`flat_tree`] tree: if
-/// the root is locked, the cells in `cells` of the subtree's nodes form a
-/// well-formed tree that is complete over the range.
-///
-/// [`flat_tree`]: vstd_extra::resource::flat_tree
-pub open spec fn dfs_locked_flat<C: PageTableConfig>(
+
+
+/// [`dfs_acquire_lock`]'s postcondition, on the cursor's own state: if the root
+/// is locked, the owner tree plus the cells this thread holds form a
+/// well-formed held tree, complete over the range.
+pub open spec fn dfs_held_wf<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     cells: Map<usize, PtLockCell>,
     node_va: Vaddr,
     va_range: Range<Vaddr>,
 ) -> bool {
     node_cell_ok(t.value().node(), cells) ==> {
-        // The ticketed form, not just the ticket-free `bundles_wf`: what a
-        // holder gets out of `lock_range` is a tree whose every grafted edge
-        // it holds the ticket for.
-        &&& crate::specs::mm::page_table::arena_tree::tree_wf(locked_cells(t, cells))
-        &&& bundles_wf(locked_cells(t, cells))
-        &&& locked_complete_in_range::<C>(
-            locked_cells(t, cells),
+        &&& held_wf(t, cells)
+        &&& held_complete_in_range::<C>(
+            t,
+            cells,
             node_va as int,
             va_range.start as int,
             va_range.end as int,
@@ -2894,7 +2865,7 @@ pub open spec fn dfs_locked_flat<C: PageTableConfig>(
     }
 }
 
-proof fn lemma_dfs_locked_flat<C: PageTableConfig>(
+proof fn lemma_dfs_held_wf<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     cells: Map<usize, PtLockCell>,
     regions: MetaRegionOwners,
@@ -2931,13 +2902,13 @@ proof fn lemma_dfs_locked_flat<C: PageTableConfig>(
                 va_range.end,
             ).1),
     ensures
-        dfs_locked_flat(t, cells, node_va, va_range),
+        dfs_held_wf(t, cells, node_va, va_range),
 {
     if node_cell_ok(t.value().node(), cells) {
         let depth = t.value().node().level() as nat;
         lemma_idx_range_spec_exact::<C>(t.value().node().level(), node_va, va_range);
-        lemma_locked_cells_wf(t, cells, regions, depth);
-        lemma_locked_cells_complete(
+        lemma_held_wf(t, cells, regions, depth);
+        lemma_held_complete(
             t,
             cells,
             regions,
@@ -2946,11 +2917,10 @@ proof fn lemma_dfs_locked_flat<C: PageTableConfig>(
             va_range.start as int,
             va_range.end as int,
         );
-        C::lemma_paging_consts_properties();
-        assert(crate::mm::MAX_NR_LEVELS == NR_LEVELS);
-        assert(locked_cells(t, cells).level() == NR_LEVELS - t.value().node().level());
     }
 }
+
+
 
 /// A node has no live guard. (Unlike [`node_unguarded`], it may be held.)
 pub open spec fn node_no_guard<C: PageTableConfig>(guards: Guards) -> spec_fn(
@@ -4162,13 +4132,13 @@ pub unsafe fn dfs_mark_stray_and_unlock<'rcu, C: PageTableConfig>(
         sub_tree.stray_mut()
     };
     let _was_stray = stray.replace(
-        Tracked(&mut root_cell.tracked_borrow_mut_value().meta.stray),
+        Tracked(root_cell.tracked_borrow_mut_stray_cell()),
         true,
     );
     proof {
         // Keep the payload's model in step with the cell just written, or
         // the bundle no longer satisfies `inv` and cannot be unlocked.
-        root_cell.tracked_borrow_mut_value().stray = true;
+        root_cell.tracked_set_stray(true);
     }
     let ghost marked_cell = root_cell;
     proof {

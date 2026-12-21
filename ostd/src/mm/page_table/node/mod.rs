@@ -728,7 +728,7 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         // - The page table node is alive. The index is inside the bound, so the page table entry is valid.
         // - All page table entries are aligned and accessed with atomic operations only.
         unsafe {
-            #[verus_spec(with Tracked(&mut cell.tracked_borrow_mut_value().ptes))]
+            #[verus_spec(with Tracked(cell.tracked_borrow_mut_ptes()))]
             store_pte(ptr.add(idx), pte, Ordering::Release)
         }
         proof {

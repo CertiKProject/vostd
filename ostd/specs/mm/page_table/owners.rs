@@ -19,7 +19,6 @@ use vstd_extra::{
     prelude::TreeNodeValue,
 };
 
-use crate::specs::mm::page_table::arena_tree::Scope;
 use crate::specs::{
     arch::*,
     mm::{
@@ -75,81 +74,9 @@ pub open spec fn vaddr_of<C: PageTableConfig>(path: TreePath<NR_ENTRIES>) -> usi
     (vaddr::<C>(path) + page_table_coverage_start_spec::<C>()) as usize
 }
 
-/// How many addresses the node at `path` covers.
-pub open spec fn span_of<C: PageTableConfig>(path: TreePath<NR_ENTRIES>) -> int {
-    page_size::<C>((C::NR_LEVELS + 1 - path.len()) as PagingLevel) as int
-}
 
-/// Whether the addresses the node at `path` covers overlap `va`.
-pub open spec fn va_overlaps<C: PageTableConfig>(
-    va_start: int,
-    va_end: int,
-    path: TreePath<NR_ENTRIES>,
-) -> bool {
-    &&& (vaddr_of::<C>(path) as int) < va_end
-    &&& va_start < (vaddr_of::<C>(path) as int) + span_of::<C>(path)
-}
 
-/// The [`Scope`](crate::specs::mm::page_table::arena_tree::Scope) of a locked
-/// virtual-address range: a node is in scope when the addresses it covers
-/// overlap the range.
-///
-/// Nothing is clipped on the way down. The predicate is evaluated at the
-/// node's own path, so narrowing follows from [`lemma_va_scope_child`]
-/// instead of being threaded through the recursion as
-/// `locked_complete_in_range` does.
-pub open spec fn va_scope<C: PageTableConfig>(
-    va_start: int,
-    va_end: int,
-) -> Scope {
-    |path: TreePath<NR_ENTRIES>| va_overlaps::<C>(va_start, va_end, path)
-}
 
-/// A child's addresses lie inside its parent's, so being in range is
-/// upward-closed: a node in scope has every ancestor in scope.
-///
-/// This is the clipping that `locked_complete_in_range` threads explicitly.
-pub proof fn lemma_va_scope_child<C: PageTableConfig>(
-    va_start: int,
-    va_end: int,
-    path: TreePath<NR_ENTRIES>,
-    i: int,
-)
-    requires
-        path.inv(),
-        path.len() < C::NR_LEVELS,
-        0 <= i < NR_ENTRIES,
-        va_overlaps::<C>(va_start, va_end, path.push_tail(i)),
-    ensures
-        va_overlaps::<C>(va_start, va_end, path),
-{
-    broadcast use {
-        TreePath::lemma_push_tail_len,
-        TreePath::lemma_push_tail_preserves_inv,
-        TreePath::lemma_index_satisfies_elem_inv,
-    };
-
-    C::lemma_paging_consts_properties();
-    C::lemma_page_table_config_constant_properties();
-    crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
-    lemma_page_size_next::<PagingConsts>((C::NR_LEVELS - path.len()) as PagingLevel);
-
-    PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, i);
-    lemma_vaddr_of_eq_int::<C>(path);
-    lemma_vaddr_of_eq_int::<C>(path.push_tail(i));
-
-    let child_span = page_size::<C>((C::NR_LEVELS - path.len()) as PagingLevel) as int;
-    assert(span_of::<C>(path.push_tail(i)) == child_span);
-    assert(span_of::<C>(path) == NR_ENTRIES * child_span);
-    assert(vaddr_of::<C>(path.push_tail(i)) as int == vaddr_of::<C>(path) as int + i * child_span);
-    assert(child_span >= 0);
-    assert(i * child_span + child_span == (i + 1) * child_span) by {
-        vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(child_span, i, 1);
-    }
-    assert((i + 1) * child_span <= NR_ENTRIES * child_span) by {
-        vstd::arithmetic::mul::lemma_mul_inequality(i + 1, NR_ENTRIES as int, child_span);
-    }
-}
 
 /// A valid path fits within the address space covered by the configured levels.
 #[verifier::spinoff_prover]
@@ -790,105 +717,6 @@ impl<C: PageTableConfig> PageTableOwner<C> {
         assert(self.0.child(i).level() == self.0.level() + 1);
     }
 
-    /// [`Self::pt_complete_at`] restricted to `scope`: every slot of a node
-    /// below `self` whose path is in `scope` is present. Slots outside `scope`
-    /// may have been lent out.
-    ///
-    /// A slot's path is read from the node's own `path` field, which
-    /// [`Self::pt_inv`] ties to the slot's position in the tree.
-    pub open spec fn pt_complete_on_at(self, scope: Scope, depth: nat) -> bool
-        decreases depth,
-    {
-        if depth == 0 {
-            true
-        } else if self.0.value().is_node() {
-            forall|i: int|
-                #![trigger self.0.has_child(i)]
-                0 <= i < NR_ENTRIES && scope(self.0.value().path.push_tail(i)) ==> self.0.has_child(
-                    i,
-                ) && PageTableOwner(self.0.child(i)).pt_complete_on_at(scope, (depth - 1) as nat)
-        } else {
-            true
-        }
-    }
-
-    /// [`Self::pt_complete_on_at`] over this subtree.
-    pub open spec fn pt_complete_on(self, scope: Scope) -> bool {
-        self.pt_complete_on_at(scope, (INC_LEVELS - self.0.level()) as nat)
-    }
-
-    /// Being complete everywhere is being complete in any scope.
-    pub proof fn lemma_pt_complete_on_at_weaken(self, scope: Scope, depth: nat)
-        requires
-            self.pt_complete_at(depth),
-        ensures
-            self.pt_complete_on_at(scope, depth),
-        decreases depth,
-    {
-        if depth > 0 && self.0.value().is_node() {
-            assert forall|i: int|
-                #![trigger self.0.has_child(i)]
-                0 <= i < NR_ENTRIES && scope(
-                    self.0.value().path.push_tail(i),
-                ) implies self.0.has_child(i) && PageTableOwner(
-                self.0.child(i),
-            ).pt_complete_on_at(scope, (depth - 1) as nat) by {
-                assert(self.0.has_child(i));
-                PageTableOwner(self.0.child(i)).lemma_pt_complete_on_at_weaken(
-                    scope,
-                    (depth - 1) as nat,
-                );
-            }
-        }
-    }
-
-    /// [`Self::lemma_pt_complete_on_at_weaken`] over this subtree.
-    pub proof fn lemma_pt_complete_on_weaken(self, scope: Scope)
-        requires
-            self.pt_complete(),
-        ensures
-            self.pt_complete_on(scope),
-    {
-        self.lemma_pt_complete_on_at_weaken(scope, (INC_LEVELS - self.0.level()) as nat);
-    }
-
-    /// A non-node subtree is complete in any scope.
-    pub proof fn lemma_non_node_pt_complete_on_at(self, scope: Scope, depth: nat)
-        requires
-            !self.0.value().is_node(),
-        ensures
-            self.pt_complete_on_at(scope, depth),
-    {
-    }
-
-    /// [`Self::pt_inv_unroll`] for a slot in `scope`, given only
-    /// completeness on `scope`.
-    #[verifier::spinoff_prover]
-    pub proof fn pt_inv_unroll_in_scope(self, scope: Scope, i: int)
-        requires
-            self.pt_inv(),
-            self.pt_complete_on(scope),
-            self.0.value().is_node(),
-            0 <= i < NR_ENTRIES,
-            scope(self.0.value().path.push_tail(i)),
-        ensures
-            self.0.has_child(i),
-            Self::pt_edge_at(self.0, i),
-            PageTableOwner(self.0.child(i)).pt_inv(),
-            PageTableOwner(self.0.child(i)).pt_complete_on(scope),
-    {
-        reveal(PageTableOwner::pt_inv_at_depth);
-        assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(
-            self.0.value(),
-            self.0.level(),
-        ));
-        assert(self.0.inv_children());
-        assert(self.0.level() < INC_LEVELS - 1);
-        assert(self.0.has_child(i));
-        assert(self.0.child(i).level() == self.0.level() + 1);
-        self.pt_inv_unroll_present(i);
-    }
-
     /// Hands the subtree at slot `i` to another holder.
     pub proof fn tracked_lend_child(tracked t: OwnerSubtree<C>, i: int) -> (tracked res: (
         OwnerSubtree<C>,
@@ -1056,27 +884,22 @@ impl<C: PageTableConfig> PageTableOwner<C> {
             crate::specs::mm::frame::meta_owners::SlotSnapshot { node: None, frame: None }));
             PageTableOwner(child).lemma_non_node_pt_inv_at_depth((depth - 1) as nat);
         };
-        // Nothing is lent out: every slot is here, and a non-node child is
-        // complete for free.
-        assert forall|i: int|
-            #![trigger owner.has_child(i)]
-            0 <= i < NR_ENTRIES implies owner.has_child(i) && PageTableOwner(
-            owner.child(i),
-        ).pt_complete_at((depth - 1) as nat) by {
-            assert(owner.has_child(i));
-            PageTableOwner(owner.child(i)).lemma_non_node_pt_complete_at((depth - 1) as nat);
-        };
         assert(owner.value().is_node());
         assert(depth > 0);
-        // Restating the `assert forall` above as a plain fact lets Z3 match
-        // it against the unfolded `pt_complete_at(depth)`; without it the
-        // final assertion failed.
-        assert(forall|i: int|
-            #![trigger owner.has_child(i)]
-            0 <= i < NR_ENTRIES ==> owner.has_child(i) && PageTableOwner(
+        // Nothing is lent out: every slot is here, and a non-node child is
+        // complete for free. Proved under the goal so the instantiation lands
+        // on `pt_complete_at`'s own trigger.
+        assert(PageTableOwner(owner).pt_complete_at(depth)) by {
+            reveal_with_fuel(PageTableOwner::pt_complete_at, 2);
+            assert forall|i: int|
+                #![trigger owner.has_child(i)]
+                0 <= i < NR_ENTRIES implies owner.has_child(i) && PageTableOwner(
                 owner.child(i),
-            ).pt_complete_at((depth - 1) as nat));
-        assert(PageTableOwner(owner).pt_complete_at(depth));
+            ).pt_complete_at((depth - 1) as nat) by {
+                assert(owner.has_child(i));
+                PageTableOwner(owner.child(i)).lemma_non_node_pt_complete_at((depth - 1) as nat);
+            };
+        }
         // Unfold the parent after establishing the opaque child invariants.
         reveal(PageTableOwner::pt_inv_at_depth);
     }
