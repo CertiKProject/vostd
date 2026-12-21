@@ -313,9 +313,7 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
 
     pub open spec fn pt_inv_children_pred() -> spec_fn(int, Option<OwnerSubtree<C>>) -> bool {
         |i: int, child: Option<OwnerSubtree<C>>|
-            child is Some ==> PageTableOwner(child->0).pt_inv() && PageTableOwner(
-                child->0,
-            ).pt_complete()
+            child is Some ==> PageTableOwner(child->0).pt_inv()
     }
 
     pub open spec fn pt_inv_children(self) -> bool {
@@ -329,7 +327,6 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
             self.children[i] is Some,
         ensures
             PageTableOwner(self.children[i]->0).pt_inv(),
-            PageTableOwner(self.children[i]->0).pt_complete(),
     {
     }
 
@@ -370,6 +367,384 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
 
     pub open spec fn all_some(self) -> bool {
         forall|i: int| 0 <= i < NR_ENTRIES ==> self.children[i] is Some
+    }
+
+    /// The first address this node covers.
+    pub open spec fn node_va(self) -> int {
+        vaddr_of::<C>(self.path()) as int
+    }
+
+    /// The start of `barrier`, clipped to the addresses this node covers.
+    pub open spec fn clip_start(self, barrier: Range<Vaddr>) -> int {
+        if (barrier.start as int) < self.node_va() {
+            self.node_va()
+        } else {
+            barrier.start as int
+        }
+    }
+
+    /// The end of `barrier`, clipped to the addresses this node covers.
+    pub open spec fn clip_end(self, barrier: Range<Vaddr>) -> int {
+        let span = page_size::<C>((self.level() + 1) as PagingLevel) as int;
+        if (barrier.end as int) < self.node_va() + span {
+            barrier.end as int
+        } else {
+            self.node_va() + span
+        }
+    }
+
+    /// Whether slot `j` covers part of `barrier`, in the index-range form
+    /// that `dfs_acquire_lock` iterates over.
+    pub open spec fn slot_in_range(self, barrier: Range<Vaddr>, j: int) -> bool {
+        let ps = page_size::<C>(self.level()) as int;
+        &&& 0 <= j < NR_ENTRIES
+        &&& (self.clip_start(barrier) - self.node_va()) / ps <= j < crate::mm::page_table::locking::ceil_div(
+            self.clip_end(barrier) - self.node_va(),
+            ps,
+        )
+    }
+
+    /// The part of the cursor's range below this node is all here: every slot
+    /// that covers part of `barrier` is present -- except the slot at `idx`
+    /// when `hole`, which the cursor has descended into -- and its subtree is
+    /// complete on its part of the range.
+    ///
+    /// Slots outside `barrier` may be absent: they are not the cursor's.
+    pub open spec fn complete_in(self, barrier: Range<Vaddr>, hole: bool) -> bool {
+        let ps = page_size::<C>(self.level()) as int;
+        let s = self.clip_start(barrier);
+        let e = self.clip_end(barrier);
+        forall|j: int|
+            #![trigger self.children[j]]
+            self.slot_in_range(barrier, j) && !(hole && j == self.idx) ==> {
+                let cva = self.node_va() + j * ps;
+                &&& self.children[j] is Some
+                &&& crate::mm::page_table::locking::pt_complete_in_range(
+                    self.children[j]->0,
+                    cva,
+                    if s < cva {
+                        cva
+                    } else {
+                        s
+                    },
+                    if e < cva + ps {
+                        e
+                    } else {
+                        cva + ps
+                    },
+                    (INC_LEVELS - self.tree_level - 1) as nat,
+                )
+            }
+    }
+
+    /// Descending into the node at `idx`: the child continuation holds all of
+    /// the range below it, because the range clipped to the child is the
+    /// parent's range clipped again; the parent, now with a hole at `idx`,
+    /// keeps the rest.
+    pub proof fn lemma_make_cont_complete_in(
+        self,
+        barrier: Range<Vaddr>,
+        idx: usize,
+        guard: PageTableGuard<'rcu, C>,
+    )
+        requires
+            self.inv(),
+            self.complete_in(barrier, false),
+            self.slot_in_range(barrier, self.idx as int),
+            self.children[self.idx as int] is Some,
+            self.children[self.idx as int]->0.value().is_node(),
+            self.children[self.idx as int]->0.value().node().level() + 1 == self.level(),
+        ensures
+            self.make_cont(idx, guard).0.complete_in(barrier, false),
+            self.make_cont(idx, guard).1.complete_in(barrier, true),
+    {
+        use vstd::arithmetic::mul::*;
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        let (child, rest) = self.make_cont(idx, guard);
+        let i0 = self.idx as int;
+        let t = self.children[i0]->0;
+        let path = self.path();
+        let ps = page_size::<C>(self.level()) as int;
+        let span = page_size::<C>((self.level() + 1) as PagingLevel) as int;
+        let node_va = self.node_va();
+        let s = self.clip_start(barrier);
+        let e = self.clip_end(barrier);
+        let depth = (INC_LEVELS - self.tree_level - 1) as nat;
+        self.lemma_inv_children_rel_unroll(i0);
+        // The child's addresses start `idx` slots into the node.
+        path.lemma_push_tail_preserves_inv(i0);
+        PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, i0);
+        lemma_vaddr_of_eq_int::<C>(path);
+        lemma_vaddr_of_eq_int::<C>(path.push_tail(i0));
+        let cva = node_va + i0 * ps;
+        assert(child.path() == path.push_tail(i0));
+        assert(child.node_va() == cva);
+        crate::specs::mm::page_table::cursor::page_size_lemmas::lemma_page_size_next::<C>(
+            self.level(),
+        );
+        crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
+        assert(span == NR_ENTRIES * ps);
+        assert(i0 * ps + ps <= NR_ENTRIES * ps) by {
+            lemma_mul_is_distributive_add_other_way(ps, i0, 1);
+            lemma_mul_inequality(i0 + 1, NR_ENTRIES as int, ps);
+        }
+        assert(0 <= i0 * ps) by {
+            lemma_mul_nonnegative(i0, ps);
+        }
+        // Clipping to the child is clipping the parent's clip again.
+        assert(child.level() + 1 == self.level());
+        let s1 = if s < cva {
+            cva
+        } else {
+            s
+        };
+        let e1 = if e < cva + ps {
+            e
+        } else {
+            cva + ps
+        };
+        assert(child.clip_start(barrier) == s1);
+        assert(child.clip_end(barrier) == e1);
+        // The parent's completeness at `idx`, unfolded one level.
+        assert(crate::mm::page_table::locking::pt_complete_in_range(t, cva, s1, e1, depth));
+        assert(depth > 0);
+        let cps = page_size::<C>(child.level()) as int;
+        assert forall|j: int|
+            #![trigger child.children[j]]
+            child.slot_in_range(barrier, j) && !(false && j == child.idx) implies {
+            let ccva = child.node_va() + j * cps;
+            &&& child.children[j] is Some
+            &&& crate::mm::page_table::locking::pt_complete_in_range(
+                child.children[j]->0,
+                ccva,
+                if child.clip_start(barrier) < ccva {
+                    ccva
+                } else {
+                    child.clip_start(barrier)
+                },
+                if child.clip_end(barrier) < ccva + cps {
+                    child.clip_end(barrier)
+                } else {
+                    ccva + cps
+                },
+                (INC_LEVELS - child.tree_level - 1) as nat,
+            )
+        } by {
+            assert(t.has_child(j));
+        }
+        assert forall|j: int|
+            #![trigger rest.children[j]]
+            rest.slot_in_range(barrier, j) && !(true && j == rest.idx) implies {
+            let jcva = rest.node_va() + j * ps;
+            &&& rest.children[j] is Some
+            &&& crate::mm::page_table::locking::pt_complete_in_range(
+                rest.children[j]->0,
+                jcva,
+                if rest.clip_start(barrier) < jcva {
+                    jcva
+                } else {
+                    rest.clip_start(barrier)
+                },
+                if rest.clip_end(barrier) < jcva + ps {
+                    rest.clip_end(barrier)
+                } else {
+                    jcva + ps
+                },
+                (INC_LEVELS - rest.tree_level - 1) as nat,
+            )
+        } by {
+            assert(rest.children[j] == self.children[j]);
+            assert(self.slot_in_range(barrier, j));
+        }
+    }
+
+    /// The converse of [`Self::lemma_make_cont_complete_in`]: putting a child
+    /// continuation that holds all of the range below it back into the hole
+    /// at `idx` gives a parent that holds all of its range.
+    pub proof fn lemma_restore_complete_in(self, child: Self, barrier: Range<Vaddr>)
+        requires
+            self.inv(),
+            child.inv(),
+            self.complete_in(barrier, true),
+            child.complete_in(barrier, false),
+            child.path() == self.path().push_tail(self.idx as int),
+            child.level() + 1 == self.level(),
+            child.tree_level == self.tree_level + 1,
+        ensures
+            self.restore(child).0.complete_in(barrier, false),
+    {
+        use vstd::arithmetic::mul::*;
+        broadcast use group_ghost_tree_lemmas;
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        let res = self.restore(child).0;
+        let i0 = self.idx as int;
+        let t = OwnerSubtree::new(child.entry_own, child.tree_level, child.children);
+        let path = self.path();
+        let ps = page_size::<C>(self.level()) as int;
+        let span = page_size::<C>((self.level() + 1) as PagingLevel) as int;
+        let node_va = self.node_va();
+        let s = self.clip_start(barrier);
+        let e = self.clip_end(barrier);
+        let depth = (INC_LEVELS - self.tree_level - 1) as nat;
+        path.lemma_push_tail_preserves_inv(i0);
+        PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, i0);
+        lemma_vaddr_of_eq_int::<C>(path);
+        lemma_vaddr_of_eq_int::<C>(path.push_tail(i0));
+        let cva = node_va + i0 * ps;
+        assert(child.node_va() == cva);
+        crate::specs::mm::page_table::cursor::page_size_lemmas::lemma_page_size_next::<C>(
+            self.level(),
+        );
+        crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
+        assert(span == NR_ENTRIES * ps);
+        assert(i0 * ps + ps <= NR_ENTRIES * ps) by {
+            lemma_mul_is_distributive_add_other_way(ps, i0, 1);
+            lemma_mul_inequality(i0 + 1, NR_ENTRIES as int, ps);
+        }
+        assert(0 <= i0 * ps) by {
+            lemma_mul_nonnegative(i0, ps);
+        }
+        let s1 = if s < cva {
+            cva
+        } else {
+            s
+        };
+        let e1 = if e < cva + ps {
+            e
+        } else {
+            cva + ps
+        };
+        assert(child.clip_start(barrier) == s1);
+        assert(child.clip_end(barrier) == e1);
+        assert(t.value() == child.entry_own);
+        assert(t.children() == child.children);
+        let cps = page_size::<C>(child.level()) as int;
+        // The restored child is complete on its part of the range.
+        assert(depth > 0);
+        assert(crate::mm::page_table::locking::pt_complete_in_range(t, cva, s1, e1, depth)) by {
+            assert forall|j: int|
+                #![trigger t.has_child(j)]
+                0 <= j < NR_ENTRIES && (s1 - cva) / cps <= j < crate::mm::page_table::locking::ceil_div(
+                    e1 - cva,
+                    cps,
+                ) implies {
+                let ccva = cva + j * cps;
+                &&& t.has_child(j)
+                &&& crate::mm::page_table::locking::pt_complete_in_range(
+                    t.child(j),
+                    ccva,
+                    if s1 < ccva {
+                        ccva
+                    } else {
+                        s1
+                    },
+                    if e1 < ccva + cps {
+                        e1
+                    } else {
+                        ccva + cps
+                    },
+                    (depth - 1) as nat,
+                )
+            } by {
+                assert(child.slot_in_range(barrier, j));
+                assert(child.children[j] is Some);
+            }
+        }
+        assert forall|j: int|
+            #![trigger res.children[j]]
+            res.slot_in_range(barrier, j) && !(false && j == res.idx) implies {
+            let jcva = res.node_va() + j * ps;
+            &&& res.children[j] is Some
+            &&& crate::mm::page_table::locking::pt_complete_in_range(
+                res.children[j]->0,
+                jcva,
+                if res.clip_start(barrier) < jcva {
+                    jcva
+                } else {
+                    res.clip_start(barrier)
+                },
+                if res.clip_end(barrier) < jcva + ps {
+                    res.clip_end(barrier)
+                } else {
+                    jcva + ps
+                },
+                (INC_LEVELS - res.tree_level - 1) as nat,
+            )
+        } by {
+            if j != i0 {
+                assert(res.children[j] == self.children[j]);
+                assert(self.slot_in_range(barrier, j));
+            }
+        }
+    }
+
+    /// Replacing the child at `idx` with a complete subtree keeps the node
+    /// complete over `barrier`.
+    pub proof fn lemma_complete_in_replace_child(self, old: Self, barrier: Range<Vaddr>)
+        requires
+            old.complete_in(barrier, false),
+            self.path() == old.path(),
+            self.level() == old.level(),
+            self.tree_level == old.tree_level,
+            self.idx == old.idx,
+            forall|j: int|
+                0 <= j < NR_ENTRIES && j != self.idx ==> #[trigger] self.children[j]
+                    == old.children[j],
+            self.children[self.idx as int] is Some,
+            PageTableOwner(self.children[self.idx as int]->0).pt_complete_at(
+                (INC_LEVELS - self.tree_level - 1) as nat,
+            ),
+        ensures
+            self.complete_in(barrier, false),
+    {
+        let ps = page_size::<C>(self.level()) as int;
+        let s = self.clip_start(barrier);
+        let e = self.clip_end(barrier);
+        assert forall|j: int|
+            #![trigger self.children[j]]
+            self.slot_in_range(barrier, j) implies {
+            let cva = self.node_va() + j * ps;
+            &&& self.children[j] is Some
+            &&& crate::mm::page_table::locking::pt_complete_in_range(
+                self.children[j]->0,
+                cva,
+                if s < cva {
+                    cva
+                } else {
+                    s
+                },
+                if e < cva + ps {
+                    e
+                } else {
+                    cva + ps
+                },
+                (INC_LEVELS - self.tree_level - 1) as nat,
+            )
+        } by {
+            let cva = self.node_va() + j * ps;
+            if j == self.idx {
+                crate::mm::page_table::locking::lemma_pt_complete_in_range_from_complete(
+                    self.children[j]->0,
+                    cva,
+                    if s < cva {
+                        cva
+                    } else {
+                        s
+                    },
+                    if e < cva + ps {
+                        e
+                    } else {
+                        cva + ps
+                    },
+                    (INC_LEVELS - self.tree_level - 1) as nat,
+                );
+            } else {
+                assert(self.children[j] == old.children[j]);
+                assert(old.slot_in_range(barrier, j));
+            }
+        }
     }
 
     pub open spec fn all_but_index_some(self) -> bool {
@@ -691,10 +1066,18 @@ impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
         &&& self.popped_too_high ==> self.level >= self.guard_level
         &&& !self.popped_too_high ==> self.level <= self.guard_level
             || self.at_or_past_barrier_end()
-        &&& self.continuations[self.level - 1].all_some()
+        // Below the guard node, the cursor holds all of its range: the slots
+        // there are present and their subtrees complete on the range. Slots
+        // outside the range, and everything above the guard node, may be
+        // absent.
+        &&& self.level <= self.guard_level ==> self.continuations[self.level - 1].complete_in(
+            self.barrier_va,
+            false,
+        )
         &&& forall|i: int|
             self.level <= i < C::NR_LEVELS ==> {
-                (#[trigger] self.continuations[i]).all_but_index_some()
+                &&& (#[trigger] self.continuations[i]).children[self.continuations[i].idx as int] is None
+                &&& i < self.guard_level ==> self.continuations[i].complete_in(self.barrier_va, true)
             }
         &&& self.level <= C::NR_LEVELS - 1 ==> {
             &&& C::TOP_LEVEL_INDEX_RANGE.start <= self.continuations[C::NR_LEVELS - 1].idx
@@ -916,6 +1299,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// the barrier range, so if it is a node the cursor holds its lock cell.
     pub proof fn lemma_cur_entry_overlaps_barrier(self)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
         ensures
@@ -925,6 +1309,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 self.barrier_va,
             ),
     {
+        self.lemma_in_barrier_va_level_le_guard_level();
+        self.lemma_cur_slot_present();
         let cont = self.continuations[self.level - 1];
         self.cur_va_in_subtree_range();
         self.lemma_inv_continuation(self.level - 1);
@@ -1175,6 +1561,12 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         self.cur_subtree().value()
     }
 
+    /// The slot the cursor points at is present. Inside its range, the
+    /// cursor's invariant guarantees it ([`Self::lemma_cur_slot_present`]).
+    pub open spec fn cur_present(self) -> bool {
+        self.continuations[self.level - 1].children[self.index() as int] is Some
+    }
+
     pub open spec fn cur_subtree(self) -> OwnerSubtree<C> {
         self.continuations[self.level - 1].children[self.index() as int]->0
     }
@@ -1189,6 +1581,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         regions: MetaRegionOwners,
     )
         requires
+            self.cur_present(),
             self.inv(),
             regions.inv(),
             self.metaregion_sound(regions),
@@ -1284,6 +1677,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         prop: PageProperty,
     )
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             level == self.level,
@@ -1303,6 +1697,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 property: prop,
             }],
     {
+        self.lemma_in_barrier_va_level_le_guard_level();
+        self.lemma_cur_slot_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         self.cur_va_in_subtree_range();
@@ -1459,6 +1855,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
 
     pub proof fn lemma_cur_subtree_inv(self)
         requires
+            self.cur_present(),
             self.inv(),
         ensures
             self.cur_subtree().inv(),
@@ -1472,6 +1869,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// Constructs an absent subtree that fits the cursor's current slot.
     pub proof fn tracked_new_absent_subtree(self) -> (tracked res: OwnerSubtree<C>)
         requires
+            self.cur_present(),
             self.inv(),
         ensures
             res.inv(),
@@ -1502,12 +1900,15 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// If the current entry is absent, `!self@.present()`.
     pub proof fn lemma_cur_entry_absent_not_present(self)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             self.cur_entry_owner().is_absent(),
         ensures
             !self@.present(),
     {
+        self.lemma_in_barrier_va_level_le_guard_level();
+        self.lemma_cur_slot_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         let cur_va = self.cur_va();
@@ -1551,6 +1952,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
 
     pub proof fn lemma_cur_entry_frame_present(self)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             self.cur_entry_owner().is_frame(),
@@ -1562,6 +1964,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 self.cur_entry_owner().frame().prop,
             ),
     {
+        self.lemma_in_barrier_va_level_le_guard_level();
+        self.lemma_cur_slot_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         self.view_preserves_inv();

@@ -69,6 +69,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// Replace the huge current mapping with the proven view of its split subtree.
     pub proof fn lemma_split_current_mappings(self, old: Self)
         requires
+            !self.popped_too_high,
+            !old.popped_too_high,
             self.inv(),
             old.inv(),
             self.in_barrier_va(),
@@ -109,6 +111,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         hide(CursorContinuation::pt_inv_children);
         hide(CursorOwner::view_mappings);
         hide(CursorContinuation::view_mappings);
+        self.lemma_cur_present();
+        old.lemma_cur_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         broadcast use {CursorContinuation::group_lemmas, CursorOwner::group_lemmas};
@@ -212,7 +216,13 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                     == other.continuations[i],
             // bottom continuation well-formed after protect
             other.continuations[self.level - 1].inv(),
-            other.continuations[self.level - 1].all_some(),
+            other.continuations[self.level - 1].children[self.continuations[self.level
+                - 1].idx as int] is Some,
+            PageTableOwner(
+                other.continuations[self.level - 1].children[self.continuations[self.level
+                    - 1].idx as int]->0,
+            ).pt_complete_at((INC_LEVELS - self.continuations[self.level - 1].tree_level
+                - 1) as nat),
             other.continuations[self.level - 1].idx == self.continuations[self.level - 1].idx,
             other.continuations[self.level - 1].entry_own.parent_level
                 == self.continuations[self.level - 1].entry_own.parent_level,
@@ -315,7 +325,15 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                     == owner0.continuations[i],
             // Bottom continuation is well-formed
             self.continuations[self.level - 1].inv(),
-            self.continuations[self.level - 1].all_some(),
+            self.continuations[self.level - 1].children[owner0.continuations[owner0.level
+                - 1].idx as int] is Some,
+            PageTableOwner(
+                self.continuations[self.level - 1].children[owner0.continuations[owner0.level
+                    - 1].idx as int]->0,
+            ).pt_complete_at((INC_LEVELS - owner0.continuations[owner0.level - 1].tree_level
+                - 1) as nat),
+            self.continuations[self.level - 1].tree_level == owner0.continuations[owner0.level
+                - 1].tree_level,
             self.continuations[self.level - 1].idx == owner0.continuations[owner0.level - 1].idx,
             self.continuations[self.level - 1].entry_own.parent_level
                 == owner0.continuations[owner0.level - 1].entry_own.parent_level,
@@ -341,6 +359,11 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             == self.continuations[self.level - 1].idx);
         assert(self.continuations[L - 1].level() == self.level);
         assert(self.continuations.contains_key(L - 1));
+        owner0.lemma_in_barrier_va_level_le_guard_level();
+        self.continuations[L - 1].lemma_complete_in_replace_child(
+            owner0.continuations[L - 1],
+            self.barrier_va,
+        );
         if self.level < C::NR_LEVELS {
             assert(self.continuations[C::NR_LEVELS - 1] == owner0.continuations[C::NR_LEVELS - 1]);
         } else {

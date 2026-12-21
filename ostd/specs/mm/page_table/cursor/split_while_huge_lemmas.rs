@@ -635,6 +635,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
 
     pub proof fn split_while_huge_node_noop(self)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             self.cur_entry_owner().is_node(),
@@ -642,6 +643,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         ensures
             self@.split_while_huge(page_size::<C>((self.level - 1) as PagingLevel)) == self@,
     {
+        self.lemma_cur_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         self.view_preserves_inv();
@@ -658,23 +660,27 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// so `split_while_huge` finds nothing to split and is a no-op for any target size.
     pub proof fn split_while_huge_absent_noop(self, size: usize)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             self.cur_entry_owner().is_absent(),
         ensures
             self@.split_while_huge(size) == self@,
     {
+        self.lemma_cur_present();
         self.view_preserves_inv();
         self.lemma_cur_entry_absent_not_present();
     }
 
     pub proof fn lemma_split_while_huge_at_level_noop(self)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
         ensures
             self@.split_while_huge(page_size::<C>(self.level as PagingLevel)) == self@,
     {
+        self.lemma_cur_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         self.view_preserves_inv();
@@ -692,6 +698,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// `old_view.split_while_huge(page_size(current_level))`.
     pub proof fn find_next_split_push_equals_split_while_huge(self, old_view: CursorView<C>)
         requires
+            self.cur_present(),
             self.inv(),
             old_view.inv(),
             self.cur_entry_owner().is_frame(),

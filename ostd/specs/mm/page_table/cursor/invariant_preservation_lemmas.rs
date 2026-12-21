@@ -509,6 +509,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         target: Mapping,
     )
         requires
+            !owner_before_replace.popped_too_high,
             self.inv(),
             owner_before_replace.inv(),
             owner_before_replace.in_barrier_va(),
@@ -536,6 +537,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         ensures
             self.metaregion_sound(regions1),
     {
+        owner_before_replace.lemma_cur_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         self.no_node_at_idx_from_slot_key(regions0, removed_idx);

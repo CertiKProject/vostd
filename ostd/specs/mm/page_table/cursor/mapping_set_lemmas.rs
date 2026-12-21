@@ -148,20 +148,6 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
         C::lemma_page_table_config_constant_properties();
         reveal(PageTableOwner::pt_inv_at_depth);
     }
-
-    /// A continuation with every slot present, each holding a complete
-    /// subtree, reassembles into a complete subtree.
-    pub proof fn as_page_table_owner_pt_complete(self)
-        requires
-            self.inv(),
-            self.all_some(),
-        ensures
-            PageTableOwner(self.as_subtree()).pt_complete(),
-    {
-        C::lemma_paging_consts_properties();
-        C::lemma_page_table_config_constant_properties();
-        reveal(PageTableOwner::pt_inv_at_depth);
-    }
 }
 
 // ─── CursorOwner mapping lemmas ──────────────────────────────────────────────
@@ -170,6 +156,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// where subtree_va = vaddr::<C>(cur_subtree path).
     pub proof fn lemma_cur_subtree_eq_filtered_mappings_path(self)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
         ensures
@@ -182,6 +169,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             }),
     {
         hide(PageTableOwner::view_rec);
+        self.lemma_in_barrier_va_level_le_guard_level();
+        self.lemma_cur_slot_present();
         C::lemma_paging_consts_properties();
         broadcast use {CursorContinuation::group_lemmas, CursorOwner::group_lemmas};
 
@@ -266,6 +255,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// Uses the shared canonical subtree boundary rather than reconstructing the VA path.
     pub proof fn lemma_cur_subtree_eq_filtered_mappings(self)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
         ensures
@@ -280,6 +270,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 )
             }),
     {
+        self.lemma_cur_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         self.lemma_cur_subtree_eq_filtered_mappings_path();
@@ -333,10 +324,204 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         );
     }
 
+    /// Inside its range, the slot the cursor points at covers part of the
+    /// range, so it is present and its subtree is complete on the range.
+    pub proof fn lemma_cur_slot_present(self)
+        requires
+            self.inv(),
+            self.in_barrier_va(),
+            self.level <= self.guard_level,
+        ensures
+            self.continuations[self.level - 1].slot_in_range(
+                self.barrier_va,
+                self.continuations[self.level - 1].idx as int,
+            ),
+            self.continuations[self.level - 1].children[self.continuations[self.level
+                - 1].idx as int] is Some,
+            self.cur_present(),
+    {
+        use vstd::arithmetic::div_mod::*;
+        use vstd::arithmetic::mul::*;
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        let cont = self.continuations[self.level - 1];
+        let idx = cont.idx as int;
+        let path = cont.path();
+        let ps = page_size::<C>(self.level) as int;
+        let span = page_size::<C>((self.level + 1) as PagingLevel) as int;
+        let node_va = cont.node_va();
+        let va = self.cur_va() as int;
+        self.lemma_inv_continuation(self.level - 1);
+        self.cur_va_in_cont_child_range(self.level - 1);
+        // The slot starts `idx` slots into the node.
+        path.lemma_push_tail_preserves_inv(idx);
+        PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, idx);
+        lemma_vaddr_of_eq_int::<C>(path);
+        lemma_vaddr_of_eq_int::<C>(path.push_tail(idx));
+        let cva = node_va + idx * ps;
+        assert(vaddr_of::<C>(path.push_tail(idx)) as int == cva);
+        lemma_nat_align_down_sound(va as nat, ps as nat);
+        assert(cva <= va < cva + ps);
+        // The node spans `NR_ENTRIES` slots.
+        crate::specs::mm::page_table::cursor::page_size_lemmas::lemma_page_size_next::<C>(
+            self.level,
+        );
+        crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
+        assert(span == NR_ENTRIES * ps);
+        assert(idx * ps + ps <= NR_ENTRIES * ps) by {
+            lemma_mul_is_distributive_add_other_way(ps, idx, 1);
+            lemma_mul_inequality(idx + 1, NR_ENTRIES as int, ps);
+        }
+        assert(0 <= idx * ps) by {
+            lemma_mul_nonnegative(idx, ps);
+        }
+        let s = cont.clip_start(self.barrier_va);
+        let e = cont.clip_end(self.barrier_va);
+        assert(node_va <= s <= va < e <= node_va + span);
+        // Floor and ceiling bound the slot index.
+        assert((s - node_va) / ps <= idx) by {
+            lemma_div_is_ordered(s - node_va, va - node_va, ps);
+            lemma_fundamental_div_mod(va - node_va, ps);
+            lemma_div_by_multiple(idx, ps);
+            assert(va - node_va < (idx + 1) * ps) by {
+                lemma_mul_is_distributive_add_other_way(ps, idx, 1);
+            }
+            lemma_div_is_ordered(va - node_va, (idx + 1) * ps - 1, ps);
+            assert(((idx + 1) * ps - 1) / ps == idx) by {
+                lemma_mul_is_distributive_add_other_way(ps, idx, 1);
+                lemma_fundamental_div_mod_converse(idx * ps + ps - 1, ps, idx, ps - 1);
+            }
+        }
+        assert(idx < crate::mm::page_table::locking::ceil_div(e - node_va, ps)) by {
+            assert(e - node_va + ps - 1 >= (idx + 1) * ps) by {
+                lemma_mul_is_distributive_add_other_way(ps, idx, 1);
+            }
+            lemma_div_is_ordered((idx + 1) * ps, e - node_va + ps - 1, ps);
+            lemma_div_by_multiple(idx + 1, ps);
+        }
+    }
+
+    /// [`Self::lemma_cur_slot_present`] in the form cursor operations have
+    /// at hand.
+    pub proof fn lemma_cur_present(self)
+        requires
+            self.inv(),
+            self.in_barrier_va(),
+            !self.popped_too_high,
+        ensures
+            self.level <= self.guard_level,
+            self.cur_present(),
+            self.continuations[self.level - 1].children[self.continuations[self.level
+                - 1].idx as int] is Some,
+    {
+        self.lemma_in_barrier_va_level_le_guard_level();
+        self.lemma_cur_slot_present();
+    }
+
+    /// A current node that lies wholly inside the barrier is held completely.
+    pub proof fn lemma_cur_subtree_complete(self)
+        requires
+            self.inv(),
+            self.in_barrier_va(),
+            !self.popped_too_high,
+            self.cur_entry_owner().is_node() ==> {
+                &&& self.barrier_va.start <= self.cur_va_range().start
+                &&& self.cur_va_range().end <= self.barrier_va.end
+            },
+        ensures
+            PageTableOwner(self.cur_subtree()).pt_complete(),
+    {
+        use vstd::arithmetic::mul::*;
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        self.lemma_cur_present();
+        self.cur_va_in_subtree_range();
+        self.lemma_inv_continuation(self.level - 1);
+        let cont = self.continuations[self.level - 1];
+        let idx = cont.idx as int;
+        let child = cont.children[idx]->0;
+        assert(child == self.cur_subtree());
+        cont.lemma_pt_inv_children_unroll(idx);
+        cont.lemma_inv_children_rel_unroll(idx);
+        if !child.value().is_node() {
+            PageTableOwner(child).lemma_non_node_pt_complete_at(
+                (INC_LEVELS - child.level()) as nat,
+            );
+            return;
+        }
+        let path = cont.path();
+        let ps = page_size::<C>(self.level) as int;
+        let span = page_size::<C>((self.level + 1) as PagingLevel) as int;
+        let node_va = cont.node_va();
+        path.lemma_push_tail_preserves_inv(idx);
+        PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, idx);
+        lemma_vaddr_of_eq_int::<C>(path);
+        lemma_vaddr_of_eq_int::<C>(path.push_tail(idx));
+        let cva = node_va + idx * ps;
+        assert(vaddr_of::<C>(path.push_tail(idx)) as int == cva);
+        assert(cva == self.cur_va_range().start as int);
+        crate::specs::mm::page_table::cursor::page_size_lemmas::lemma_page_size_next::<C>(
+            self.level,
+        );
+        crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
+        assert(idx * ps + ps <= span) by {
+            lemma_mul_is_distributive_add_other_way(ps, idx, 1);
+            lemma_mul_inequality(idx + 1, NR_ENTRIES as int, ps);
+        }
+        assert(0 <= idx * ps) by {
+            lemma_mul_nonnegative(idx, ps);
+        }
+        let s = cont.clip_start(self.barrier_va);
+        let e = cont.clip_end(self.barrier_va);
+        self.lemma_cur_slot_present();
+        assert(self.barrier_va.start <= cva);
+        assert(node_va <= cva);
+        assert(s <= cva);
+        assert(cva + ps <= node_va + span);
+        assert(cva + ps <= usize::MAX) by {
+            crate::specs::arch::lemma_arch_specific_consts_properties::<C>();
+            crate::specs::mm::page_table::vaddr_range_proofs::lemma_leading_bits_properties::<C>();
+            lemma_page_size_is_pow2_pte_index_bit_offset::<C>((C::NR_LEVELS + 1) as PagingLevel);
+            lemma_page_size_spec_values::<C>();
+            vstd::arithmetic::power2::lemma2_to64();
+            vstd::arithmetic::power2::lemma2_to64_rest();
+            assert(page_table_coverage_end_spec::<C>() <= usize::MAX + 1);
+            lemma_page_size_monotone::<C>(self.level, self.guard_level);
+            assert(self.barrier_va.end + page_size::<C>(self.guard_level)
+                <= page_table_coverage_end_spec::<C>()) by {
+                reveal(<CursorOwner as Inv>::inv);
+            };
+            assert(self.cur_va() < self.barrier_va.end);
+        }
+        assert(self.cur_va_range().end as int == cva + ps);
+        assert(cva + ps <= self.barrier_va.end);
+        assert(cva + ps <= e);
+        assert(cont.complete_in(self.barrier_va, false));
+        assert(crate::mm::page_table::locking::pt_complete_in_range(
+            child,
+            cva,
+            cva,
+            cva + ps,
+            (INC_LEVELS - child.level()) as nat,
+        ));
+        assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(child.value(), child.level()))
+            by {
+            reveal(TreeNode::inv);
+        };
+        assert(child.value().node().level() + 1 == self.level);
+        crate::mm::page_table::locking::lemma_pt_complete_in_range_covering(
+            child,
+            cva,
+            cva,
+            cva + ps,
+        );
+    }
+
     /// The current subtree's VA range [subtree_va, subtree_va + page_size(level)) is contained
     /// within the VA range of any ancestor continuation's child that the cursor descended through.
     proof fn subtree_va_in_ancestor_range(self, lvl: int)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             self.level - 1 < lvl < C::NR_LEVELS,
@@ -352,6 +537,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 )
             }),
     {
+        self.lemma_in_barrier_va_level_le_guard_level();
+        self.lemma_cur_slot_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         self.cur_va_in_cont_child_range(self.level - 1);
@@ -556,7 +743,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.as_page_table_owner().0.inv(),
             self.as_page_table_owner().0.level() == self.continuations[C::NR_LEVELS - 1].tree_level,
             self.as_page_table_owner().pt_inv(),
-            self.as_page_table_owner().pt_complete(),
     {
         C::lemma_paging_consts_properties();
         self.lemma_restore_to_level(C::NR_LEVELS);
@@ -645,7 +831,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.level <= level <= C::NR_LEVELS,
         ensures
             self.restore_to_level(level).inv(),
-            self.restore_to_level(level).all_some(),
             self.restore_to_level(level).entry_own == self.continuations[level - 1].entry_own,
             self.restore_to_level(level).tree_level == self.continuations[level - 1].tree_level,
             self.restore_to_level(level).guard == self.continuations[level - 1].guard,

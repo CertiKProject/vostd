@@ -114,6 +114,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// The current subtree starts at the cursor's aligned slot boundary and contains its VA.
     pub proof fn cur_va_in_subtree_range(self)
         requires
+            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
         ensures
@@ -125,6 +126,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 page_size::<C>(self.level) as nat,
             ),
     {
+        self.lemma_in_barrier_va_level_le_guard_level();
+        self.lemma_cur_slot_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         self.cur_va_in_cont_child_range(self.level - 1);

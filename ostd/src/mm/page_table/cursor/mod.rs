@@ -53,7 +53,7 @@ use crate::mm::{
 
 use super::{EntryOwner, PageTablePageMeta};
 
-mod locking;
+pub(crate) mod locking;
 
 use core::{fmt::Debug, marker::PhantomData, mem::ManuallyDrop, ops::Range};
 
@@ -459,6 +459,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             let level = self.level;
             proof {
                 owner.lemma_cur_node_locked(*guards);
+                owner.lemma_cur_present();
             }
 
             #[verus_spec(with Tracked(owner), Tracked(regions))]
@@ -547,7 +548,9 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                         assert(PageTableOwner(owner_before_push.cur_subtree()).query_leaf(cur_va)
                             == PageTableOwner(owner.cur_subtree()).query_leaf(cur_va)) by {
                             reveal(PageTableOwner::query_leaf);
+                            owner_before_push.lemma_cur_present();
                             owner_before_push.lemma_cur_subtree_inv();
+                            owner.lemma_cur_present();
                         };
                     }
                     continue;
@@ -978,8 +981,8 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 owner.lemma_cur_pte_index();
                 owner.lemma_in_barrier_va_level_le_guard_level();
                 owner.lemma_inv_continuation(owner.level - 1);
-                assert(owner.continuations[owner.level - 1].all_some()
-                    && owner.continuations[owner.level - 1].level() == owner.level) by {
+                owner.lemma_cur_present();
+                assert(owner.continuations[owner.level - 1].level() == owner.level) by {
                     reveal(<CursorOwner as Inv>::inv);
                 };
             }
@@ -1379,6 +1382,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                         lemma_page_size_ge_base::<C>(owner0.level);
                         lemma_page_size_ge_base::<C>(self.level);
                         lemma_page_size_divides::<C>(self.level, owner0.level);
+                        owner.lemma_cur_present();
                         assert(owner.cur_entry_owner().is_frame()) by {
                             reveal(<CursorOwner as Inv>::inv);
                         };
@@ -1977,6 +1981,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
         self.path[self.level as usize - 1] = Some(child_pt);
 
         proof {
+            owner.lemma_cur_present();
             owner.push_level_owner_preserves_invs(child_pt, *regions, *guards);
             owner.push_level_owner_decreases_steps(child_pt);
             owner.push_level_owner_preserves_mappings(child_pt);
@@ -1992,6 +1997,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             old(self).inv(),
             old(owner).inv(),
             old(owner).in_barrier_va(),
+            !old(owner).popped_too_high,
             old(self).wf(*old(owner)),
             1 <= old(self).level <= C::NR_LEVELS,
             old(self).path[old(self).level - 1] is Some,
@@ -2031,6 +2037,7 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
         let ghost owner0 = *owner;
         proof {
             self.lemma_pte_index_matches_owner(owner0);
+            owner0.lemma_cur_present();
         }
 
         let node = path_slot_as_mut(&mut self.path, self.level as usize - 1);
@@ -2163,6 +2170,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             C::lemma_page_table_config_constant_properties();
         }
         proof {
+            owner.lemma_cur_present();
             owner.lemma_cont_entry_metaregion_at(*regions, owner.level - 1);
             self.0.lemma_pte_index_matches_owner(*owner);
             let cont = owner.continuations[owner.level - 1];
@@ -2221,9 +2229,6 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             continuation.entry_own.tracked_put_node(parent_owner);
             cont0.take_put_child();
             owner.continuations.tracked_insert(owner.level - 1, continuation);
-            assert(owner.continuations[owner.level - 1].all_some()) by {
-                let cont_new = owner.continuations[owner.level - 1];
-            };
             assert(owner.continuations[owner.level - 1].inv()) by {
                 let cont_new = owner.continuations[owner.level - 1];
                 cont_new.lemma_continuation_inv_holds_after_child_restore(
@@ -2485,6 +2490,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             C::lemma_page_table_config_constant_properties();
         }
         proof {
+            owner.lemma_cur_present();
             let cont = owner.continuations[owner.level - 1];
             cont.lemma_map_children_unroll(
                 CursorOwner::node_unlocked(*guards, owner.barrier_va),
@@ -2667,8 +2673,9 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             let ghost regions0 = *regions;
             let cur_child = {
                 proof {
-                    assert(1 <= owner.level <= C::NR_LEVELS && owner.continuations[owner.level
-                        - 1].all_some() && owner.continuations[owner.level - 1].level()
+                    owner.lemma_cur_present();
+                    assert(1 <= owner.level <= C::NR_LEVELS && owner.cur_present()
+                        && owner.continuations[owner.level - 1].level()
                         == owner.level && self.0.path[self.0.level - 1] is Some) by {
                         reveal(<CursorOwner as Inv>::inv);
                     };
@@ -2873,11 +2880,11 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                                 let eo = owner_pre_none.continuations[i].entry_own;
                             };
                         };
+                        let ghost cont_new = owner.continuations[owner.level - 1];
+                        PageTableOwner::<C>::lemma_fresh_node_pt_inv(
+                            cont_new.children[cont_new.idx as int].unwrap(),
+                        );
                         assert(owner.continuations[owner.level - 1].inv()) by {
-                            let cont_new = owner.continuations[owner.level - 1];
-                            PageTableOwner::<C>::lemma_fresh_node_pt_inv(
-                                cont_new.children[cont_new.idx as int].unwrap(),
-                            );
                             cont_new.lemma_continuation_inv_holds_after_child_restore(
                                 cont_pre_alloc,
                                 cont_pre_alloc.entry_own.node(),
@@ -3027,6 +3034,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                         C::lemma_paging_consts_properties();
                         C::lemma_page_table_config_constant_properties();
                         lemma_page_size_divides::<C>(self.0.level, owner_before_frame.level);
+                        owner.lemma_cur_present();
                         assert(owner.cur_entry_owner().is_frame()) by {
                             reveal(<CursorOwner as Inv>::inv);
                         };
@@ -3289,6 +3297,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             assert(new_owner.value().metaregion_sound(*regions)) by {
                 reveal(<MetaRegionOwners as Inv>::inv);
             };
+            owner.lemma_cur_present();
             let cont = owner.continuations[owner.level - 1];
             cont.lemma_inv_children_unroll(cont.idx as int);
             cont.lemma_inv_children_rel_unroll(cont.idx as int);
@@ -3463,6 +3472,9 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         if find_result.is_none() {
             return None;
         }
+        proof {
+            owner.lemma_cur_present();
+        }
         let tracked subtree = owner.tracked_new_absent_subtree();
 
         proof {
@@ -3519,9 +3531,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                 };
                 owner_before_replace.lemma_inv_continuation(owner_before_replace.level - 1);
                 let cont = owner_before_replace.continuations[owner_before_replace.level - 1];
-                assert(cont.all_some()) by {
-                    reveal(<CursorOwner as Inv>::inv);
-                };
+                owner_before_replace.lemma_cur_present();
                 cont.lemma_inv_children_rel_unroll(cont.idx as int);
                 owner_before_replace.lemma_new_child_mappings_eq_target(
                     cur_st,
@@ -3870,11 +3880,15 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         let va = self.0.va;
         let level = self.0.level;
 
+        proof {
+            owner0.lemma_cur_present();
+            owner0.lemma_cur_subtree_complete();
+        }
         assert(1 <= owner0.level <= C::NR_LEVELS && pte_index_spec::<C>(
             owner0.va,
             (owner0.level) as PagingLevel,
-        ) == owner0.continuations[owner0.level - 1].idx && owner0.continuations[owner0.level
-            - 1].all_some() && owner0.continuations[owner0.level - 1].level() == owner0.level
+        ) == owner0.continuations[owner0.level - 1].idx
+            && owner0.continuations[owner0.level - 1].level() == owner0.level
             && self.0.path[level - 1] is Some) by {
             reveal(<CursorOwner as Inv>::inv);
         };

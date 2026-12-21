@@ -233,6 +233,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
 
     pub proof fn push_level_owner_preserves_mappings(self, guard: PageTableGuard<'rcu, C>)
         requires
+            self.cur_present(),
             self.inv(),
             self.level > 1,
             self.cur_entry_owner().is_node(),
@@ -310,6 +311,10 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             pte_index_spec::<C>(self.cur_va(), (self.level - 1) as PagingLevel),
             guard,
         );
+        self.lemma_cur_slot_present();
+        self.lemma_inv_continuation(self.level - 1);
+        old_cont.lemma_pt_inv_children_unroll(old_cont.idx as int);
+        old_cont.lemma_inv_children_rel_unroll(old_cont.idx as int);
 
         assert(child.inv_children_rel()) by {
             assert forall|j: int|
@@ -334,7 +339,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 &&& child.children[j].unwrap().value().path == child.path().push_tail(j)
             } by {
                 let gc = child.children[j].unwrap();
-                PageTableOwner(child_node).pt_inv_unroll(j);
+                PageTableOwner(child_node).pt_inv_unroll_present(j);
 
             };
         };
@@ -343,18 +348,20 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 0 <= j < child.children.len()
                     && #[trigger] child.children[j] is Some implies PageTableOwner(
                 child.children[j].unwrap(),
-            ).pt_inv() && PageTableOwner(child.children[j].unwrap()).pt_complete() by {
-                PageTableOwner(child_node).pt_inv_unroll(j);
+            ).pt_inv() by {
+                PageTableOwner(child_node).pt_inv_unroll_present(j);
 
             };
         };
 
-        assert(new_owner.continuations[new_owner.level - 1].all_some()) by {
-            assert forall|j: int| 0 <= j < NR_ENTRIES implies child.children[j] is Some by {
-                PageTableOwner(child_node).pt_inv_unroll(j);
-
-            };
-        };
+        // The new continuation holds all of the range below it, and the old
+        // one keeps the rest around its new hole.
+        assert(child_node.value().node().level() + 1 == old_cont.level());
+        old_cont.lemma_make_cont_complete_in(
+            self.barrier_va,
+            pte_index_spec::<C>(self.cur_va(), (self.level - 1) as PagingLevel),
+            guard,
+        );
 
     }
 
@@ -389,6 +396,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     {
         hide(CursorContinuation::view_mappings);
         hide(CursorOwner::view_mappings);
+        self.lemma_cur_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         reveal(CursorContinuation::map_children);
@@ -459,6 +467,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
 
     pub proof fn tracked_push_level_owner(tracked &mut self, guard: PageTableGuard<'rcu, C>)
         requires
+            old(self).cur_present(),
             old(self).inv(),
             old(self).level > 1,
         ensures
@@ -512,6 +521,40 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         )
     }
 
+    /// Popping a level keeps the cursor's structural invariant: the child
+    /// continuation goes back into its parent's hole.
+    #[verifier::spinoff_prover]
+    pub proof fn lemma_pop_level_owner_inv(self)
+        requires
+            self.inv(),
+            self.level < C::NR_LEVELS,
+        ensures
+            self.pop_level_owner().0.inv(),
+    {
+        hide(rec_vaddr);
+        hide(page_size_spec);
+        hide(CursorContinuation::pt_inv_children);
+        hide(CursorContinuation::view_mappings);
+        hide(CursorOwner::view_mappings);
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        let child = self.continuations[self.level - 1];
+        child.as_page_table_owner_pt_inv();
+        let cont = self.continuations[self.level as int];
+        assert(cont.restore(child).0.pt_inv_children()) by {
+            reveal(CursorContinuation::pt_inv_children);
+            reveal(PageTableOwner::pt_inv_at_depth);
+        };
+        self.lemma_inv_continuation(self.level - 1);
+        self.lemma_inv_continuation(self.level as int);
+        if self.level < self.guard_level {
+            assert(child.path() == cont.path().push_tail(cont.idx as int));
+            assert(child.level() + 1 == cont.level());
+            assert(child.tree_level == cont.tree_level + 1);
+            cont.lemma_restore_complete_in(child, self.barrier_va);
+        }
+    }
+
     #[verifier::spinoff_prover]
     #[verifier::rlimit(200)]
     pub proof fn pop_level_owner_preserves_invs(self, guards: Guards, regions: MetaRegionOwners)
@@ -543,6 +586,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             reveal(CursorContinuation::pt_inv_children);
             reveal(PageTableOwner::pt_inv_at_depth);
         };
+        self.lemma_pop_level_owner_inv();
 
 
         // The child goes back below its parent; the cursor holds its lock cell.
@@ -622,6 +666,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             return;
         }
         if self.index() + 1 >= NR_ENTRIES && self.level < C::NR_LEVELS {
+            self.lemma_pop_level_owner_inv();
             self.pop_level_owner().0.lemma_move_forward_not_popped_too_high();
         }
     }
@@ -724,6 +769,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             assert(Self::max_steps_subtree(l) * 0nat == 0) by (nonlinear_arith);
 
             if !popped.popped_too_high {
+                self.lemma_pop_level_owner_inv();
                 popped.lemma_move_forward_owner_decreases_steps();
 
             } else {
@@ -763,6 +809,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         let popped = self.pop_level_owner().0;
         assert(self.move_forward_owner_spec().va == popped.move_forward_owner_spec().va);
         if !popped.popped_too_high {
+            self.lemma_pop_level_owner_inv();
             popped.lemma_move_forward_va_is_align_up();
             popped.lemma_va_plus_page_size_no_overflow(popped.level);
         } else {
@@ -879,6 +926,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             let popped = self.pop_level_owner().0;
 
             self.lemma_pop_level_owner_preserves_mappings();
+            self.lemma_pop_level_owner_inv();
             popped.lemma_move_forward_owner_preserves_mappings();
         }
     }
@@ -973,6 +1021,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     {
         hide(CursorContinuation::view_mappings);
         hide(CursorOwner::view_mappings);
+        self.lemma_cur_present();
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         reveal(CursorContinuation::map_children);

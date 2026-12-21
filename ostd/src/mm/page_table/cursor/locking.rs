@@ -283,13 +283,10 @@ pub fn lock_range<'rcu, C: PageTableConfig>(
         let tracked node = locked_subtree.tracked_borrow_value().tracked_borrow_node();
         node.lemma_held_cell(*guards, cursor_own.cells);
         node.tracked_lemma_holds(cursor_own.cells.tracked_borrow(node.slot_vaddr()));
-        lemma_pt_complete_in_range_from_complete(
-            locked_subtree,
-            cur_node_va as int,
-            va.start as int,
-            va.end as int,
-            (INC_LEVELS - locked_subtree.level()) as nat,
-        );
+        assert(cur_node_va == nat_align_down(
+            va.start as nat,
+            page_size::<C>((guard_level + 1) as PagingLevel) as nat,
+        ) as Vaddr);
     }
     #[verus_spec(with Tracked(&locked_subtree), Tracked(&mut cursor_own.cells), Tracked(guards), Tracked(regions))]
     dfs_acquire_lock(guard, &mut subtree_root, cur_node_va, va.clone());
@@ -613,6 +610,16 @@ pub open spec fn locked_subtree_ready<'rcu, C: PageTableConfig>(
     let ps_up = page_size::<C>((level + 1) as PagingLevel);
     let node_va = nat_align_down(va.start as nat, ps_up as nat) as Vaddr;
     &&& cont.all_some()
+    // Every slot below the root that covers part of the range is here. (The
+    // traversal reads the whole table, so it has the rest too, but the
+    // cursor only keeps its range.)
+    &&& pt_complete_in_range(
+        t,
+        node_va as int,
+        va.start as int,
+        va.end as int,
+        (INC_LEVELS - t.level()) as nat,
+    )
     // The root's lock cell is held: it was just locked.
     &&& cont.entry_own.node().held_in(guards)
     &&& PageTableOwner(t).metaregion_sound(regions)
@@ -1417,7 +1424,9 @@ pub open spec fn dfs_held_below<C: PageTableConfig>(
 
 /// Every slot that the DFS over `[va_start, va_end)` visits is present: the
 /// completeness `dfs_acquire_lock` and `dfs_release_lock` need, shaped like
-/// [`dfs_held_below`]. Slots outside the range may have been lent out.
+/// [`dfs_held_below`], and what the cursor keeps over its range. Slots outside
+/// the range may have been lent out. Unlike the DFS, it also covers the frame
+/// slots of level-1 nodes.
 pub open spec fn pt_complete_in_range<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     node_va: int,
@@ -1427,7 +1436,7 @@ pub open spec fn pt_complete_in_range<C: PageTableConfig>(
 ) -> bool
     decreases depth,
 {
-    depth > 0 && t.value().is_node() && t.value().node().level() > 1 ==> {
+    depth > 0 && t.value().is_node() ==> {
         let ps = page_size::<C>(t.value().node().level()) as int;
         forall|i: int|
             #![trigger t.has_child(i)]
@@ -1455,7 +1464,7 @@ pub open spec fn pt_complete_in_range<C: PageTableConfig>(
 }
 
 /// A complete subtree is complete on any range.
-proof fn lemma_pt_complete_in_range_from_complete<C: PageTableConfig>(
+pub proof fn lemma_pt_complete_in_range_from_complete<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     node_va: int,
     va_start: int,
@@ -1468,7 +1477,7 @@ proof fn lemma_pt_complete_in_range_from_complete<C: PageTableConfig>(
         pt_complete_in_range(t, node_va, va_start, va_end, depth),
     decreases depth,
 {
-    if depth > 0 && t.value().is_node() && t.value().node().level() > 1 {
+    if depth > 0 && t.value().is_node() {
         let ps = page_size::<C>(t.value().node().level()) as int;
         assert forall|i: int|
             #![trigger t.has_child(i)]
@@ -1517,7 +1526,7 @@ proof fn lemma_pt_complete_in_range_from_complete<C: PageTableConfig>(
 
 /// [`PageTableOwner::pt_inv_unroll`] for a slot the DFS visits, given only
 /// [`pt_complete_in_range`].
-proof fn lemma_pt_complete_in_range_unroll<C: PageTableConfig>(
+pub proof fn lemma_pt_complete_in_range_unroll<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     node_va: int,
     va_start: int,
@@ -1528,7 +1537,6 @@ proof fn lemma_pt_complete_in_range_unroll<C: PageTableConfig>(
         PageTableOwner(t).pt_inv(),
         pt_complete_in_range(t, node_va, va_start, va_end, (INC_LEVELS - t.level()) as nat),
         t.value().is_node(),
-        t.value().node().level() > 1,
         0 <= i < NR_ENTRIES,
         (va_start - node_va) / (page_size::<C>(t.value().node().level()) as int) <= i < ceil_div(
             va_end - node_va,
@@ -1564,6 +1572,76 @@ proof fn lemma_pt_complete_in_range_unroll<C: PageTableConfig>(
     PageTableOwner(t).pt_inv_unroll_present(i);
     assert(t.inv_children());
     assert(t.child(i).level() == t.level() + 1);
+}
+
+/// A node whose whole span lies in the range is complete: every slot is
+/// visited, all the way down.
+pub proof fn lemma_pt_complete_in_range_covering<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+)
+    requires
+        PageTableOwner(t).pt_inv(),
+        pt_complete_in_range(t, node_va, va_start, va_end, (INC_LEVELS - t.level()) as nat),
+        t.value().is_node() ==> {
+            &&& va_start <= node_va
+            &&& node_va + page_size::<C>((t.value().node().level() + 1) as PagingLevel) <= va_end
+        },
+    ensures
+        PageTableOwner(t).pt_complete(),
+    decreases INC_LEVELS - t.level(),
+{
+    use crate::specs::mm::page_table::cursor::page_size_lemmas::*;
+    use vstd::arithmetic::div_mod::*;
+    use vstd::arithmetic::mul::*;
+    if t.value().is_node() && t.level() < INC_LEVELS {
+        assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(t.value(), t.level()));
+        let level = t.value().node().level();
+        C::lemma_paging_consts_properties();
+        lemma_page_size_next::<C>(level);
+        crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
+        let ps = page_size::<C>(level) as int;
+        assert(NR_ENTRIES * ps <= va_end - node_va);
+        assert((va_start - node_va) / ps <= 0) by {
+            lemma_div_is_ordered(va_start - node_va, 0, ps);
+        };
+        assert(ceil_div(va_end - node_va, ps) >= NR_ENTRIES) by {
+            lemma_div_is_ordered(NR_ENTRIES * ps, va_end - node_va + ps - 1, ps);
+            lemma_div_multiples_vanish(NR_ENTRIES as int, ps);
+        };
+        let depth = (INC_LEVELS - t.level()) as nat;
+        assert(depth > 0);
+        // Proved under the goal so the instantiation lands on
+        // `pt_complete_at`'s own trigger.
+        assert(PageTableOwner(t).pt_complete_at(depth)) by {
+            reveal_with_fuel(PageTableOwner::pt_complete_at, 2);
+            assert forall|i: int|
+                #![trigger t.has_child(i)]
+                0 <= i < NR_ENTRIES implies t.has_child(i) && PageTableOwner(
+                    t.child(i),
+                ).pt_complete_at((depth - 1) as nat) by {
+                lemma_pt_complete_in_range_unroll(t, node_va, va_start, va_end, i);
+                let cva = node_va + i * ps;
+                assert(va_start <= cva) by {
+                    lemma_mul_nonnegative(i, ps);
+                };
+                assert(cva + ps <= va_end) by {
+                    lemma_mul_inequality(i + 1, NR_ENTRIES as int, ps);
+                    lemma_mul_is_distributive_add_other_way(ps, i, 1);
+                };
+                let c = t.child(i);
+                if c.value().is_node() {
+                    assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(c.value(), c.level()));
+                    assert(c.value().node().level() + 1 == level);
+                }
+                lemma_pt_complete_in_range_covering(c, cva, cva, cva + ps);
+                assert(c.level() == t.level() + 1);
+                assert(PageTableOwner(c).pt_complete_at((depth - 1) as nat));
+            }
+        }
+    }
 }
 
 /// [`dfs_held_below`] survives changing cells only below `prefix`, in a
