@@ -31,12 +31,10 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
     pub proof fn as_page_table_owner_preserves_view_mappings(self)
         requires
             self.inv(),
-            self.all_some(),
         ensures
             self.as_page_table_owner().view_rec(self.path()) == self.view_mappings(),
             self.as_subtree().inv(),
             PageTableOwner(self.as_subtree()).pt_inv(),
-            PageTableOwner(self.as_subtree()).pt_complete(),
     {
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
@@ -48,7 +46,7 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
     pub proof fn view_mappings_take_child(self)
         requires
             self.inv(),
-            self.all_some(),
+            self.children[self.idx as int] is Some,
         ensures
             self.take_child().1.view_mappings() == self.view_mappings()
                 - self.view_mappings_take_child_spec(),
@@ -101,7 +99,7 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
         requires
             self.inv(),
             child.inv(),
-            self.all_but_index_some(),
+            self.children[self.idx as int] is None,
         ensures
             self.put_child(child).view_mappings() == self.view_mappings() + PageTableOwner(
                 child,
@@ -133,7 +131,6 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
     proof fn as_subtree_inv(self)
         requires
             self.inv(),
-            self.all_some(),
         ensures
             self.as_subtree().inv(),
     {
@@ -144,9 +141,21 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
     pub proof fn as_page_table_owner_pt_inv(self)
         requires
             self.inv(),
-            self.all_some(),
         ensures
             PageTableOwner(self.as_subtree()).pt_inv(),
+    {
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        reveal(PageTableOwner::pt_inv_at_depth);
+    }
+
+    /// A continuation with every slot present, each holding a complete
+    /// subtree, reassembles into a complete subtree.
+    pub proof fn as_page_table_owner_pt_complete(self)
+        requires
+            self.inv(),
+            self.all_some(),
+        ensures
             PageTableOwner(self.as_subtree()).pt_complete(),
     {
         C::lemma_paging_consts_properties();

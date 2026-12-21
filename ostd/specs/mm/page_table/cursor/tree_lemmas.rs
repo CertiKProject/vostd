@@ -106,8 +106,6 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
         requires
             self.inv(),
             child.inv(),
-            self.all_but_index_some(),
-            child.all_some(),
         ensures
             self.restore(child).0.as_subtree() == self.put_child(child.as_subtree()).as_subtree(),
     {

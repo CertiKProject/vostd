@@ -149,7 +149,7 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
         guard: PageTableGuard<'rcu, C>,
     ) -> (tracked res: Self)
         requires
-            old(self).all_some(),
+            old(self).children[old(self).idx as int] is Some,
             old(self).children.len() == NR_ENTRIES,
             old(self).idx < NR_ENTRIES,
             idx < NR_ENTRIES,
