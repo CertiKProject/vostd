@@ -249,6 +249,7 @@ pub fn lock_range<'rcu, C: PageTableConfig>(
     }
 
     let ghost cont0 = cont;
+    let ghost mut pruned0 = cont0.as_subtree();
     let tracked mut locked_subtree = OwnerSubtree::<C>::tracked_new(
         cont.entry_own,
         cont.tree_level,
@@ -303,6 +304,7 @@ pub fn lock_range<'rcu, C: PageTableConfig>(
             va.end as int,
             depth,
         );
+        pruned0 = pruned;
         let tracked (entry_own, children) = pruned.tracked_into_parts();
         cont.entry_own = entry_own;
         cont.children = children;
@@ -349,8 +351,89 @@ pub fn lock_range<'rcu, C: PageTableConfig>(
             #![trigger regions.slot_owners[i]]
             regions.contains(i) && regions.ref_count(i) != REF_COUNT_UNUSED ==> regions.ref_count(i)
                 + 1 < REF_COUNT_MAX));
+        // The cursor's view is what the guard subtree that the traversal
+        // locked maps in the barrier range.
+        //
+        // This does not relate the view to `pt_own`'s: the traversal is
+        // trusted, and does not say that the guard subtree is `pt_own`'s.
+        // Since another cursor may change the rest of the table while this
+        // one holds its locks, the relation belongs with a concurrent
+        // specification of the traversal, not with an assumption here.
+        lemma_locked_cursor_view(
+            res.1@,
+            cont0,
+            pruned0,
+            (INC_LEVELS - cont0.tree_level) as nat,
+        );
     }
     res
+}
+
+/// The view of a cursor that [`lock_range`] creates: what the guard subtree
+/// it locked (`cont0`, as the traversal returned it) maps in the barrier
+/// range. The cursor's mappings are some of the subtree's, including every
+/// one that overlaps the range.
+#[verifier::spinoff_prover]
+proof fn lemma_locked_cursor_view<'rcu, C: PageTableConfig>(
+    owner: CursorOwner<'rcu, C>,
+    cont0: CursorContinuation<'rcu, C>,
+    pruned: OwnerSubtree<C>,
+    depth: nat,
+)
+    requires
+        owner.inv(),
+        owner.level == owner.guard_level,
+        cont0.inv(),
+        pt_pruned(
+            cont0.as_subtree(),
+            pruned,
+            owner.prefix as int,
+            owner.barrier_va.start as int,
+            owner.barrier_va.end as int,
+            depth,
+        ),
+        owner.continuations[owner.guard_level - 1].entry_own == pruned.value(),
+        owner.continuations[owner.guard_level - 1].children == pruned.children(),
+    ensures
+        ({
+            let v = cont0.as_page_table_owner().view_rec(cont0.path());
+            &&& owner.view_mappings().subset_of(v)
+            &&& forall|m: crate::specs::mm::page_table::Mapping|
+                #[trigger] v.contains(m) && owner.barrier_va.start < m.va_range.end
+                    && m.va_range.start < owner.barrier_va.end ==> owner.view_mappings().contains(m)
+        }),
+{
+    C::lemma_paging_consts_properties();
+    C::lemma_page_table_config_constant_properties();
+    let g = owner.guard_level;
+    let cont = owner.continuations[g - 1];
+    let path = cont0.path();
+    let t = cont0.as_subtree();
+    OwnerSubtree::<C>::lemma_new_properties(cont0.entry_own, cont0.tree_level, cont0.children);
+    owner.lemma_inv_continuation(g - 1);
+    lemma_guard_node_vaddr(owner);
+    cont0.as_page_table_owner_pt_inv();
+    assert(cont.path() == path);
+    // The pruned subtree's view is the cursor's.
+    let n = PageTableOwner(pruned);
+    assert(n.view_rec(path) == cont.view_mappings()) by {
+        assert(n.view_rec_node_children(path) =~= cont.children.map(
+            |i, child: Option<OwnerSubtree<C>>|
+                if child is Some {
+                    PageTableOwner(child->0).view_rec(cont.path().push_tail(i))
+                } else {
+                    Set::empty()
+                },
+        ));
+    }
+    assert forall|m: crate::specs::mm::page_table::Mapping|
+        owner.view_mappings().contains(m) <==> #[trigger] cont.view_mappings().contains(m) by {
+        owner.lemma_view_mappings_contains();
+        if cont.view_mappings().contains(m) {
+            owner.lemma_view_mappings_intro(m, g - 1);
+        }
+    }
+    assert(pt_view_pruned(t, pruned, owner.prefix as int, owner.barrier_va.start as int, owner.barrier_va.end as int));
 }
 
 /// The part of the cursor's range within its guard node stays clear of
@@ -1544,9 +1627,63 @@ pub proof fn lemma_pt_nodes_in_range_flat<C: PageTableConfig>(
     reveal_with_fuel(pt_nodes_in_range, 2);
 }
 
+/// `new` maps what `old` maps in `[va_start, va_end)`: its mappings are
+/// some of `old`'s, including every one that overlaps the range. (It may
+/// also keep some outside the range, e.g. the frames of a locked node.)
+///
+/// This holds for a well-formed `old` at its own path, whose VA is `node_va`.
+pub open spec fn pt_view_pruned<C: PageTableConfig>(
+    old: OwnerSubtree<C>,
+    new: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+) -> bool {
+    let path = old.value().path;
+    PageTableOwner(old).pt_inv() && path.inv() && path.len() == old.level()
+        && old.value().parent_level + old.level() == C::NR_LEVELS + 1 && node_va == vaddr_of::<C>(
+        path,
+    ) ==> {
+        &&& PageTableOwner(new).view_rec(path).subset_of(PageTableOwner(old).view_rec(path))
+        &&& forall|m: crate::specs::mm::page_table::Mapping|
+            #[trigger] PageTableOwner(old).view_rec(path).contains(m) && va_start < m.va_range.end
+                && m.va_range.start < va_end ==> PageTableOwner(new).view_rec(path).contains(m)
+    }
+}
+
+/// A slot of a node at `node_va` whose index is outside the range that
+/// [`pt_nodes_in_range`] and [`pt_complete_in_range`] check lies entirely
+/// outside `[va_start, va_end)`.
+proof fn lemma_slot_outside_range(node_va: int, va_start: int, va_end: int, ps: int, i: int)
+    requires
+        ps > 0,
+        0 <= i,
+        !((va_start - node_va) / ps <= i < ceil_div(va_end - node_va, ps)),
+    ensures
+        node_va + (i + 1) * ps <= va_start || va_end <= node_va + i * ps,
+{
+    use vstd::arithmetic::div_mod::*;
+    use vstd::arithmetic::mul::*;
+
+    let x = va_start - node_va;
+    let z = va_end - node_va + ps - 1;
+    lemma_fundamental_div_mod(x, ps);
+    lemma_mod_bound(x, ps);
+    lemma_fundamental_div_mod(z, ps);
+    lemma_mod_bound(z, ps);
+    lemma_mul_is_commutative(ps, x / ps);
+    lemma_mul_is_commutative(ps, z / ps);
+    lemma_mul_is_distributive_add_other_way(ps, i, 1);
+    if i < x / ps {
+        lemma_mul_inequality(i + 1, x / ps, ps);
+    } else {
+        lemma_mul_inequality(z / ps, i, ps);
+    }
+}
+
 /// `new` is `old` pruned to `[va_start, va_end)`: the same root, with only
-/// the nodes in the range ([`pt_nodes_in_range`]), and everything of the
-/// range that `old` has.
+/// the nodes in the range ([`pt_nodes_in_range`]), everything of the range
+/// that `old` has, and the same mappings in the range ([`pt_view_pruned`]).
 pub open spec fn pt_pruned<C: PageTableConfig>(
     old: OwnerSubtree<C>,
     new: OwnerSubtree<C>,
@@ -1566,6 +1703,7 @@ pub open spec fn pt_pruned<C: PageTableConfig>(
         va_end,
         depth,
     )
+    &&& pt_view_pruned(old, new, node_va, va_start, va_end)
 }
 
 /// Prunes `t` to what a cursor over `[va_start, va_end)` owns: drops every
@@ -1673,8 +1811,136 @@ pub proof fn tracked_prune_to_range<C: PageTableConfig>(
             assert(r.value() == t0.value());
         }
     }
+    assert(pt_view_pruned(t0, r, node_va, va_start, va_end)) by {
+        lemma_prune_view(t0, r, node_va, va_start, va_end, depth);
+    }
     assert(r.value() == t0.value() && r.level() == t0.level());
     r
+}
+
+/// The step of [`pt_view_pruned`] for [`tracked_prune_to_range`]: the
+/// children that the pruning keeps are pruned, and those it drops are
+/// nodes outside the range.
+#[verifier::spinoff_prover]
+proof fn lemma_prune_view<C: PageTableConfig>(
+    t0: OwnerSubtree<C>,
+    r: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+    depth: nat,
+)
+    requires
+        depth > 0,
+        t0.inv(),
+        r.inv(),
+        t0.value().is_node(),
+        r.value() == t0.value(),
+        r.level() == t0.level(),
+        forall|j: int|
+            #![trigger r.children()[j]]
+            0 <= j < NR_ENTRIES ==> {
+                let ps = page_size::<C>(t0.value().node().level()) as int;
+                let cva = node_va + j * ps;
+                if (va_start - node_va) / ps <= j < ceil_div(va_end - node_va, ps) {
+                    &&& t0.children()[j] is Some <==> r.children()[j] is Some
+                    &&& t0.children()[j] is Some ==> pt_pruned(
+                        t0.children()[j]->0,
+                        r.children()[j]->0,
+                        cva,
+                        if va_start < cva {
+                            cva
+                        } else {
+                            va_start
+                        },
+                        if va_end < cva + ps {
+                            va_end
+                        } else {
+                            cva + ps
+                        },
+                        (depth - 1) as nat,
+                    )
+                } else if t0.children()[j] is Some && t0.children()[j]->0.value().is_node() {
+                    r.children()[j] is None
+                } else {
+                    r.children()[j] == t0.children()[j]
+                }
+            },
+    ensures
+        pt_view_pruned(t0, r, node_va, va_start, va_end),
+{
+    let path = t0.value().path;
+    let o = PageTableOwner(t0);
+    let n = PageTableOwner(r);
+    if o.pt_inv() && path.inv() && path.len() == t0.level() && t0.value().parent_level + t0.level()
+        == C::NR_LEVELS + 1 && node_va == vaddr_of::<C>(path) {
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(t0.value(), t0.level()));
+        let ps = page_size::<C>(t0.value().node().level()) as int;
+        crate::specs::mm::page_table::cursor::page_size_lemmas::lemma_page_size_ge_base::<C>(
+            t0.value().node().level(),
+        );
+        // A node is above the leaf level.
+        assert(t0.value().inv());
+        assert(t0.value().node().inv());
+        assert(path.len() < C::NR_LEVELS);
+        {
+            // What a child at slot `i` of `t0` needs for `pt_view_pruned` and
+            // `lemma_view_rec_vaddr_range`.
+            assert forall|i: int|
+                #![trigger t0.children()[i]]
+                0 <= i < NR_ENTRIES && t0.children()[i] is Some implies {
+                    let c = t0.children()[i]->0;
+                    let cp = path.push_tail(i);
+                    &&& c.value().path == cp
+                    &&& PageTableOwner(c).pt_inv()
+                    &&& cp.inv()
+                    &&& cp.len() == c.level()
+                    &&& cp.len() <= C::NR_LEVELS
+                    &&& c.value().parent_level + c.level() == C::NR_LEVELS + 1
+                    &&& c.value().parent_level == (C::NR_LEVELS + 1 - c.level()) as PagingLevel
+                    &&& vaddr_of::<C>(cp) == node_va + i * ps
+                } by {
+                assert(t0.has_child(i));
+                o.pt_inv_unroll_present(i);
+                path.lemma_push_tail_preserves_inv(i);
+                PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, i);
+                lemma_vaddr_of_eq_int::<C>(path);
+                lemma_vaddr_of_eq_int::<C>(path.push_tail(i));
+                assert(t0.inv_children());
+            }
+            assert forall|m: crate::specs::mm::page_table::Mapping|
+                #[trigger] n.view_rec(path).contains(m) implies o.view_rec(path).contains(m) by {
+                let i = n.view_rec_contains_choose(path, m);
+                assert(t0.children()[i] is Some);
+                let cp = path.push_tail(i);
+                assert(PageTableOwner(t0.children()[i]->0).view_rec(cp).contains(m));
+                o.lemma_view_rec_contains_intro(path, m, i);
+            }
+            assert forall|m: crate::specs::mm::page_table::Mapping|
+                #[trigger] o.view_rec(path).contains(m) && va_start < m.va_range.end
+                    && m.va_range.start < va_end implies n.view_rec(path).contains(m) by {
+                let i = o.view_rec_contains_choose(path, m);
+                let c = t0.children()[i]->0;
+                let cp = path.push_tail(i);
+                let cva = node_va + i * ps;
+                PageTableOwner(c).lemma_view_rec_vaddr_range(cp, m);
+                assert(cva <= m.va_range.start && m.va_range.end <= cva + ps);
+                if !((va_start - node_va) / ps <= i < ceil_div(va_end - node_va, ps)) {
+                    lemma_slot_outside_range(node_va, va_start, va_end, ps, i);
+                    assert(cva + ps == node_va + (i + 1) * ps) by (nonlinear_arith)
+                        requires
+                            cva == node_va + i * ps,
+                    ;
+                }
+                assert(r.children()[i] is Some);
+                assert(PageTableOwner(r.children()[i]->0).view_rec(cp).contains(m));
+                n.lemma_view_rec_contains_intro(path, m, i);
+            }
+            assert(n.view_rec(path).subset_of(o.view_rec(path)));
+        }
+    }
 }
 
 /// [`tracked_prune_to_range`] on the children of a node, from slot `i` on.
