@@ -131,15 +131,15 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// adds back one `subtree(self.level)` to count the current level's
     /// in-progress entry.
     ///
-    /// The base case is `level > C::NR_LEVELS` (not `== C::NR_LEVELS`) so that
-    /// `level == C::NR_LEVELS` itself contributes a non-zero term. This avoids
-    /// degenerate behavior at the root: without it, `max_steps` collapses
-    /// to 0 at the root and `push_level` from the root cannot decrease.
+    /// The base case is `level > guard_level` (not `== guard_level`) so that
+    /// `level == guard_level` itself contributes a non-zero term. This avoids
+    /// degenerate behavior at the guard node: without it, `max_steps`
+    /// collapses to 0 there and `push_level` from it cannot decrease.
     pub open spec fn max_steps_partial(self, level: usize) -> nat
-        decreases C::NR_LEVELS + 1 - level,
-        when level <= C::NR_LEVELS + 1
+        decreases self.guard_level + 1 - level,
+        when level <= self.guard_level + 1
     {
-        if level > C::NR_LEVELS {
+        if level > self.guard_level {
             0
         } else {
             let cont = self.continuations[level - 1];
@@ -163,17 +163,18 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// Two owners with the same idx values from `start` upward have the same max_steps_partial.
     pub proof fn lemma_max_steps_partial_eq(self, other: Self, start: usize)
         requires
-            1 <= start <= C::NR_LEVELS + 1,
+            1 <= start <= self.guard_level + 1,
+            self.guard_level == other.guard_level,
             forall|k: int|
-                start - 1 <= k < C::NR_LEVELS ==> #[trigger] self.continuations[k].idx
+                start - 1 <= k < self.guard_level ==> #[trigger] self.continuations[k].idx
                     == other.continuations[k].idx,
         ensures
             self.max_steps_partial(start) == other.max_steps_partial(start),
-        decreases C::NR_LEVELS + 1 - start,
+        decreases self.guard_level + 1 - start,
     {
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
-        if start <= C::NR_LEVELS {
+        if start <= self.guard_level {
             self.lemma_max_steps_partial_eq(other, (start + 1) as usize);
         }
     }
@@ -264,7 +265,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         assert forall|m: Mapping|
             self.view_mappings().contains(m) implies new_owner.view_mappings().contains(m) by {
             let i = choose|i: int|
-                self.level - 1 <= i < C::NR_LEVELS && (
+                self.level - 1 <= i < self.guard_level && (
                 #[trigger] self.continuations[i]).view_mappings().contains(m);
             if i == self.level - 1 {
                 if old_cont.view_mappings_take_child_spec().contains(m) {
@@ -292,7 +293,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             // Guard distinctness: the new guard points to a different node than all existing continuations
             forall|i: int|
                 #![trigger self.continuations[i]]
-                self.level - 1 <= i < C::NR_LEVELS ==> self.continuations[i].guard.inner.slot_vaddr()
+                self.level - 1 <= i < self.guard_level ==> self.continuations[i].guard.inner.slot_vaddr()
                     != guard.inner.slot_vaddr(),
         ensures
             self.push_level_owner(guard).inv(),
@@ -412,7 +413,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         assert forall|i: int|
             #![trigger self.continuations[i]]
             self.level - 1 <= i
-                < C::NR_LEVELS implies self.continuations[i].guard.inner.slot_vaddr()
+                < self.guard_level implies self.continuations[i].guard.inner.slot_vaddr()
             != guard.inner.slot_vaddr() by {
             reveal(CursorOwner::path_metaregion_sound);
             let cont_i = self.continuations[i];
@@ -731,11 +732,11 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
 
     /// After popping a level, the total view_mappings is preserved.
     /// The restored parent at index self.level absorbs the child's mappings,
-    /// and both are within the view_mappings range [self.level, C::NR_LEVELS).
+    /// and both are within the view_mappings range [self.level, guard_level).
     pub proof fn lemma_pop_level_owner_preserves_mappings(self)
         requires
             self.inv(),
-            self.level < C::NR_LEVELS,
+            self.level < self.guard_level,
             self.in_barrier_va(),
         ensures
             self.pop_level_owner().0@.mappings == self@.mappings,
@@ -765,7 +766,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             assert forall|m: Mapping|
                 self.view_mappings().contains(m) implies popped.view_mappings().contains(m) by {
                 let i = choose|i: int|
-                    self.level - 1 <= i < C::NR_LEVELS && (
+                    self.level - 1 <= i < self.guard_level && (
                     #[trigger] self.continuations[i]).view_mappings().contains(m);
                 if i == self.level - 1 {
                     assert(popped.continuations[self.level as int].view_mappings().contains(m));
@@ -806,7 +807,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 assert forall|m: Mapping|
                     self.view_mappings().contains(m) implies result.view_mappings().contains(m) by {
                     let i = choose|i: int|
-                        self.level - 1 <= i < C::NR_LEVELS && (
+                        self.level - 1 <= i < self.guard_level && (
                         #[trigger] self.continuations[i]).view_mappings().contains(m);
                     if i == self.level - 1 {
                         assert(result.continuations[i].view_mappings().contains(m));
@@ -942,7 +943,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         assert forall|i: int|
             #![trigger new_owner.continuations[i]]
             new_owner.level - 1 <= i
-                < C::NR_LEVELS implies new_owner.continuations[i].map_children(h) by {
+                < new_owner.guard_level implies new_owner.continuations[i].map_children(h) by {
             if i == self.level - 2 {
                 assert forall|j: int|
                     #![trigger child_cont.children[j]]

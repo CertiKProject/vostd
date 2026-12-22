@@ -257,8 +257,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 &&& r.unwrap().0.va < r.unwrap().0.barrier_va.end
                 &&& r.unwrap().0.va == va.start
                 &&& r.unwrap().0.barrier_va == *va
-                &&& r.unwrap().1@.as_page_table_owner() == pt_own
-                &&& r.unwrap().1@.continuations[C::NR_LEVELS - 1].path() == pt_own.0.value().path
             },
             !Self::cursor_new_success_conditions(*va) ==> r is Err,
             forall|idx: int| #![trigger final(regions).slot_owners[idx].paths_in_pt]
@@ -1427,10 +1425,10 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 assert(cont.view_mappings() == before_clamp.continuations[owner.level
                     - 1].view_mappings());
                 let views = owner.continuations.filter_keys(
-                    |i| owner.level - 1 <= i < C::NR_LEVELS,
+                    |i| owner.level - 1 <= i < owner.guard_level,
                 ).map_values(|c: CursorContinuation<'rcu, C>| c.view_mappings());
                 let old_views = before_clamp.continuations.filter_keys(
-                    |i| before_clamp.level - 1 <= i < C::NR_LEVELS,
+                    |i| before_clamp.level - 1 <= i < before_clamp.guard_level,
                 ).map_values(|c: CursorContinuation<'rcu, C>| c.view_mappings());
                 assert(views =~= old_views);
                 assert(owner@.mappings == before_clamp@.mappings);
@@ -2859,7 +2857,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                         assert forall|i: int|
                             #![auto]
                             owner.level <= i
-                                < C::NR_LEVELS implies owner.continuations[i].map_children(
+                                < owner.guard_level implies owner.continuations[i].map_children(
                             g_unlocked,
                         ) && owner.continuations[i].map_children(g_sound) by {
                             owner_pre_none.lemma_inv_continuation(i);
@@ -2888,7 +2886,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                             assert forall|i: int|
                                 #![trigger owner.continuations[i]]
                                 owner.level - 1 <= i
-                                    < C::NR_LEVELS implies owner.continuations[i].entry_own.metaregion_sound(
+                                    < owner.guard_level implies owner.continuations[i].entry_own.metaregion_sound(
                             *regions) by {
                                 owner_pre_none.lemma_inv_continuation(i);
                                 owner_pre_none.lemma_cont_entry_metaregion_at(regions_after_ref, i);
@@ -4015,7 +4013,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             let g_sound = PageTableOwner::<C>::metaregion_sound_pred(*regions);
             let f_unlocked = CursorOwner::node_unlocked(guards_initial, owner.barrier_va);
 
-            assert forall|i: int| #![auto] owner0.level <= i < C::NR_LEVELS implies {
+            assert forall|i: int| #![auto] owner0.level <= i < owner0.guard_level implies {
                 owner.continuations[i].map_children(g_sound)
             } by {
                 reveal(<CursorOwner as Inv>::inv);
@@ -4098,7 +4096,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                 assert forall|i: int|
                     #![trigger owner.continuations[i]]
                     owner.level - 1 <= i
-                        < C::NR_LEVELS implies owner.continuations[i].entry_own.metaregion_sound(
+                        < owner.guard_level implies owner.continuations[i].entry_own.metaregion_sound(
                     *regions,
                 ) by {
                     let eo = owner0.continuations[i].entry_own;
@@ -4331,7 +4329,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                         #![trigger
                             owner.continuations[i],
                             owner_before_dfs.continuations[i]]
-                        owner.level - 1 <= i < C::NR_LEVELS implies {
+                        owner.level - 1 <= i < owner.guard_level implies {
                         &&& owner.continuations[i].children
                             == owner_before_dfs.continuations[i].children
                         &&& owner.continuations[i].entry_own
@@ -4340,7 +4338,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                     assert forall|i: int|
                         #![trigger owner.continuations[i]]
                         owner.level - 1 <= i
-                            < C::NR_LEVELS implies owner.continuations[i].map_children(
+                            < owner.guard_level implies owner.continuations[i].map_children(
                         CursorOwner::node_unlocked_except(guards1, locked_addr, owner.barrier_va),
                     ) by {
                         reveal(CursorContinuation::map_children);
@@ -4348,7 +4346,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
 
                     let f = PageTableOwner::<C>::metaregion_sound_pred(*regions);
 
-                    assert forall|i: int| #![auto] owner.level - 1 <= i < C::NR_LEVELS implies {
+                    assert forall|i: int| #![auto] owner.level - 1 <= i < owner.guard_level implies {
                         &&& f(owner.continuations[i].entry_own, owner.continuations[i].path())
                         &&& owner.continuations[i].map_children(f)
                     } by {
@@ -4394,7 +4392,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                     assert forall|i: int|
                         #![trigger owner.continuations[i]]
                         owner.level - 1 <= i
-                            < C::NR_LEVELS implies owner.continuations[i].map_children(g) by {
+                            < owner.guard_level implies owner.continuations[i].map_children(g) by {
                         owner.lemma_inv_continuation(i);
                         let cont = owner.continuations[i];
                         let cont_b = owner_before_dfs.continuations[i];
@@ -4449,7 +4447,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                                 m,
                             ) implies #[trigger] owner_before_dfs.view_mappings().contains(m) by {
                             let i = choose|i: int|
-                                owner.level - 1 <= i < C::NR_LEVELS
+                                owner.level - 1 <= i < owner.guard_level
                                     && #[trigger] owner.continuations[i].view_mappings().contains(
                                     m,
                                 );
@@ -4460,7 +4458,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                                 m,
                             ) implies owner.view_mappings().contains(m) by {
                             let i = choose|i: int|
-                                owner_before_dfs.level - 1 <= i < C::NR_LEVELS
+                                owner_before_dfs.level - 1 <= i < owner_before_dfs.guard_level
                                     && #[trigger] owner_before_dfs.continuations[i].view_mappings().contains(
                                 m);
                             owner.lemma_inv_continuation(i);

@@ -69,8 +69,6 @@ broadcast use group_ghost_tree_lemmas;
         ret.0.va < ret.0.barrier_va.end,
         ret.0.va == va.start,
         ret.0.barrier_va == *va,
-        (*ret.1).as_page_table_owner() == pt_own,
-        (*ret.1).continuations[C::NR_LEVELS - 1].path() == pt_own.0.value().path,
         (forall |i: int| #![trigger old(regions).slot_owners[i]]
             old(regions).contains(i)
             && old(regions).ref_count(i)
@@ -295,6 +293,9 @@ pub fn lock_range<'rcu, C: PageTableConfig>(
         let tracked (entry_own, children) = locked_subtree.tracked_into_parts();
         cont.entry_own = entry_own;
         cont.children = children;
+        // The cursor keeps only the guard node: the traversal's ancestors
+        // are not locked, so they are not the cursor's.
+        cursor_own.continuations = Map::tracked_empty();
         cursor_own.continuations.tracked_insert(cursor_own.level - 1, cont);
     }
 
@@ -326,8 +327,7 @@ pub fn lock_range<'rcu, C: PageTableConfig>(
         assert(res.1.locked_range().start <= res.0.barrier_va.start);
         assert(res.0.barrier_va.end <= res.1.locked_range().end);
         assume(res.0.invariants(*res.1, *regions, *guards) && res.0.level == res.0.guard_level
-            && res.0.va < res.0.barrier_va.end && (*res.1).as_page_table_owner() == pt_own && (
-        *res.1).continuations[C::NR_LEVELS - 1].path() == pt_own.0.value().path);
+            && res.0.va < res.0.barrier_va.end);
         assume((forall|i: int|
             #![trigger old(regions).slot_owners[i]]
             old(regions).contains(i) && old(regions).ref_count(i) != REF_COUNT_UNUSED ==> old(
@@ -1138,7 +1138,7 @@ proof fn lemma_subtree_not_under<C: PageTableConfig>(
 proof fn lemma_cont_path_prefix<'rcu, C: PageTableConfig>(owner: CursorOwner<'rcu, C>, i: int)
     requires
         owner.inv(),
-        owner.level - 1 <= i < C::NR_LEVELS,
+        owner.level - 1 <= i < owner.guard_level,
     ensures
         PageTableOwner::<C>::is_prefix_of(
             owner.continuations[i].path().push_tail(owner.continuations[i].idx as int),
@@ -1188,7 +1188,7 @@ pub proof fn lemma_cursor_nodes_not_under<'rcu, C: PageTableConfig>(
     ensures
         forall|i: int|
             #![trigger owner.continuations[i]]
-            owner.level - 1 <= i < C::NR_LEVELS ==> owner.continuations[i].map_children(
+            owner.level - 1 <= i < owner.guard_level ==> owner.continuations[i].map_children(
                 not_under_pred::<C>(
                     regions,
                     owner.continuations[owner.level - 1].path().push_tail(owner.index() as int),
@@ -1196,7 +1196,7 @@ pub proof fn lemma_cursor_nodes_not_under<'rcu, C: PageTableConfig>(
             ),
         forall|i: int|
             #![trigger owner.continuations[i]]
-            owner.level - 1 <= i < C::NR_LEVELS ==> !addr_under::<C>(
+            owner.level - 1 <= i < owner.guard_level ==> !addr_under::<C>(
                 regions,
                 owner.continuations[i].entry_own.node().slot_vaddr(),
                 owner.continuations[owner.level - 1].path().push_tail(owner.index() as int),
@@ -1207,7 +1207,7 @@ pub proof fn lemma_cursor_nodes_not_under<'rcu, C: PageTableConfig>(
     let h = not_under_pred::<C>(regions, prefix);
     assert forall|i: int|
         #![trigger owner.continuations[i]]
-        owner.level - 1 <= i < C::NR_LEVELS implies owner.continuations[i].map_children(h) by {
+        owner.level - 1 <= i < owner.guard_level implies owner.continuations[i].map_children(h) by {
         owner.lemma_inv_continuation(i);
         lemma_cont_path_prefix(owner, i);
         let cont = owner.continuations[i];
@@ -1248,7 +1248,7 @@ pub proof fn lemma_cursor_nodes_not_under<'rcu, C: PageTableConfig>(
     reveal(CursorOwner::path_metaregion_sound);
     assert forall|i: int|
         #![trigger owner.continuations[i]]
-        owner.level - 1 <= i < C::NR_LEVELS implies !addr_under::<C>(
+        owner.level - 1 <= i < owner.guard_level implies !addr_under::<C>(
         regions,
         owner.continuations[i].entry_own.node().slot_vaddr(),
         prefix,

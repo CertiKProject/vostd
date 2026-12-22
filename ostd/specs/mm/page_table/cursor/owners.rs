@@ -1063,21 +1063,29 @@ impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
         >()
         // The cursor never ascends above its guard node.
         &&& self.level <= self.guard_level
-        // Below the guard node, the cursor holds all of its range: the slots
-        // there are present and their subtrees complete on the range. Slots
-        // outside the range, and everything above the guard node, may be
-        // absent.
+        // The cursor holds the nodes from its guard node down to its current
+        // node, and all of its range below them: the slots there are present
+        // and their subtrees complete on the range. Slots outside the range
+        // may be absent. It holds nothing above the guard node.
         &&& self.continuations[self.level - 1].complete_in(self.barrier_va, false)
         &&& forall|i: int|
-            self.level <= i < C::NR_LEVELS ==> {
+            self.level <= i < self.guard_level ==> {
                 &&& (#[trigger] self.continuations[i]).children[self.continuations[i].idx as int] is None
-                &&& i < self.guard_level ==> self.continuations[i].complete_in(self.barrier_va, true)
+                &&& self.continuations[i].complete_in(self.barrier_va, true)
             }
-        &&& self.level <= C::NR_LEVELS - 1 ==> {
+        &&& forall|i: int| #[trigger]
+            self.continuations.contains_key(i) ==> self.level - 1 <= i < self.guard_level
+        // The guard node is the node at `prefix`.
+        &&& forall|k: int|
+            0 <= k < C::NR_LEVELS - self.guard_level ==> #[trigger] self.continuations[self.guard_level
+                - 1].path()[k] == pte_index_spec::<C>(self.prefix, (C::NR_LEVELS - k) as PagingLevel)
+        // When the guard node is the root, the root's entries outside the
+        // configured index range are not the cursor's to use.
+        &&& self.guard_level == C::NR_LEVELS && self.level < C::NR_LEVELS ==> {
             &&& C::TOP_LEVEL_INDEX_RANGE.start <= self.continuations[C::NR_LEVELS - 1].idx
                 < C::TOP_LEVEL_INDEX_RANGE.end
         }
-        &&& forall|j: int|
+        &&& self.guard_level == C::NR_LEVELS ==> forall|j: int|
             #![trigger self.continuations[C::NR_LEVELS - 1].children[j]]
             0 <= j < NR_ENTRIES && !(C::TOP_LEVEL_INDEX_RANGE.start <= j
                 < C::TOP_LEVEL_INDEX_RANGE.end) ==> {
@@ -1096,11 +1104,6 @@ impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
             < page_table_managed_end_spec::<C>()
         &&& vaddr_leading_part_spec::<C>(self.va) == vaddr_leading_part_spec::<C>(self.prefix)
         &&& vaddr_leading_part_spec::<C>(self.prefix) == page_table_coverage_start_spec::<C>()
-        &&& forall|i: int|
-            #![trigger self.continuations[i].idx]
-            self.guard_level <= i < C::NR_LEVELS ==> self.continuations[i].idx == pte_index_spec::<
-                C,
-            >(self.prefix, (i + 1) as PagingLevel)
         &&& (self.in_locked_range() || self.level < self.guard_level) ==> forall|i: int|
             self.guard_level <= i < C::NR_LEVELS ==> #[trigger] pte_index_spec::<C>(
                 self.va,
@@ -1109,27 +1112,27 @@ impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
                 self.prefix,
                 (i + 1) as PagingLevel,
             )
+        // The continuations from the current level up to the guard level.
         // Extending MAX_NR_LEVELS requires more clauses here and in Cursor::wf.
-        &&& self.level <= 4 <= C::NR_LEVELS ==> {
+        &&& self.level <= 4 <= self.guard_level ==> {
             &&& self.continuations.contains_key(3)
             &&& self.continuations[3].inv()
             &&& self.continuations[3].level() == 4
             &&& self.continuations[3].entry_own.parent_level
                 == 5
-            // After leaving the guard node, its continuations retain their old indices.
             &&& self.in_locked_range() ==> pte_index_spec::<C>(self.va, 4)
                 == self.continuations[3].idx
         }
-        &&& self.level <= 3 <= C::NR_LEVELS ==> {
+        &&& self.level <= 3 <= self.guard_level ==> {
             &&& self.continuations.contains_key(2)
             &&& self.continuations[2].inv()
             &&& self.continuations[2].level() == 3
             &&& self.continuations[2].entry_own.parent_level == 4
             &&& self.in_locked_range() ==> pte_index_spec::<C>(self.va, 3)
                 == self.continuations[2].idx
-            &&& 4 <= C::NR_LEVELS ==> self.continuations[2].guard.inner.slot_vaddr()
+            &&& 4 <= self.guard_level ==> self.continuations[2].guard.inner.slot_vaddr()
                 != self.continuations[3].guard.inner.slot_vaddr()
-            &&& 3 < C::NR_LEVELS ==> {
+            &&& 3 < self.guard_level ==> {
                 // Path consistency: child path = parent path pushed with parent's index
                 &&& self.continuations[2].path() == self.continuations[3].path().push_tail(
                     self.continuations[3].idx as int,
@@ -1147,18 +1150,18 @@ impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
                     == self.continuations[3].entry_own.node().slot_view@[self.continuations[3].idx as int]
             }
         }
-        &&& self.level <= 2 <= C::NR_LEVELS ==> {
+        &&& self.level <= 2 <= self.guard_level ==> {
             &&& self.continuations.contains_key(1)
             &&& self.continuations[1].inv()
             &&& self.continuations[1].level() == 2
             &&& self.continuations[1].entry_own.parent_level == 3
             &&& self.in_locked_range() ==> pte_index_spec::<C>(self.va, 2)
                 == self.continuations[1].idx
-            &&& 3 <= C::NR_LEVELS ==> self.continuations[1].guard.inner.slot_vaddr()
+            &&& 3 <= self.guard_level ==> self.continuations[1].guard.inner.slot_vaddr()
                 != self.continuations[2].guard.inner.slot_vaddr()
-            &&& 4 <= C::NR_LEVELS ==> self.continuations[1].guard.inner.slot_vaddr()
+            &&& 4 <= self.guard_level ==> self.continuations[1].guard.inner.slot_vaddr()
                 != self.continuations[3].guard.inner.slot_vaddr()
-            &&& 2 < C::NR_LEVELS ==> {
+            &&& 2 < self.guard_level ==> {
                 // Path consistency: child path = parent path pushed with parent's index
                 &&& self.continuations[1].path() == self.continuations[2].path().push_tail(
                     self.continuations[2].idx as int,
@@ -1176,20 +1179,20 @@ impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
                     == self.continuations[2].entry_own.node().slot_view@[self.continuations[2].idx as int]
             }
         }
-        &&& self.level <= 1 <= C::NR_LEVELS ==> {
+        &&& self.level <= 1 <= self.guard_level ==> {
             &&& self.continuations.contains_key(0)
             &&& self.continuations[0].inv()
             &&& self.continuations[0].level() == 1
             &&& self.continuations[0].entry_own.parent_level == 2
             &&& self.in_locked_range() ==> pte_index_spec::<C>(self.va, 1)
                 == self.continuations[0].idx
-            &&& 2 <= C::NR_LEVELS ==> self.continuations[0].guard.inner.slot_vaddr()
+            &&& 2 <= self.guard_level ==> self.continuations[0].guard.inner.slot_vaddr()
                 != self.continuations[1].guard.inner.slot_vaddr()
-            &&& 3 <= C::NR_LEVELS ==> self.continuations[0].guard.inner.slot_vaddr()
+            &&& 3 <= self.guard_level ==> self.continuations[0].guard.inner.slot_vaddr()
                 != self.continuations[2].guard.inner.slot_vaddr()
-            &&& 4 <= C::NR_LEVELS ==> self.continuations[0].guard.inner.slot_vaddr()
+            &&& 4 <= self.guard_level ==> self.continuations[0].guard.inner.slot_vaddr()
                 != self.continuations[3].guard.inner.slot_vaddr()
-            &&& 1 < C::NR_LEVELS ==> {
+            &&& 1 < self.guard_level ==> {
                 // Path consistency: child path = parent path pushed with parent's index
                 &&& self.continuations[0].path() == self.continuations[1].path().push_tail(
                     self.continuations[1].idx as int,
@@ -1259,7 +1262,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     ) -> bool {
         forall|i: int|
             #![trigger self.continuations[i]]
-            self.level - 1 <= i < C::NR_LEVELS ==> { self.continuations[i].map_children(f) }
+            self.level - 1 <= i < self.guard_level ==> { self.continuations[i].map_children(f) }
     }
 
     /// The cursor holds the lock cell of its current node.
@@ -1329,7 +1332,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         ensures
             forall|i: int|
                 #![trigger self.continuations[i]]
-                self.level - 1 <= i < C::NR_LEVELS ==> self.continuations[i].map_children(
+                self.level - 1 <= i < self.guard_level ==> self.continuations[i].map_children(
                     Self::node_unlocked(guards, self.barrier_va),
                 ),
     {
@@ -1461,19 +1464,19 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             ) as Vaddr);
             assert(pte_index_spec::<C>(self.va, i) == pte_index_spec::<C>(next, i));
         };
-        if self.level <= 1 <= C::NR_LEVELS {
+        if self.level <= 1 <= self.guard_level {
             assert(self.in_locked_range() ==> pte_index_spec::<C>(self.va, 1)
                 == self.continuations[0].idx);
         }
-        if self.level <= 2 <= C::NR_LEVELS {
+        if self.level <= 2 <= self.guard_level {
             assert(self.in_locked_range() ==> pte_index_spec::<C>(self.va, 2)
                 == self.continuations[1].idx);
         }
-        if self.level <= 3 <= C::NR_LEVELS {
+        if self.level <= 3 <= self.guard_level {
             assert(self.in_locked_range() ==> pte_index_spec::<C>(self.va, 3)
                 == self.continuations[2].idx);
         }
-        if self.level <= 4 <= C::NR_LEVELS {
+        if self.level <= 4 <= self.guard_level {
             assert(self.in_locked_range() ==> pte_index_spec::<C>(self.va, 4)
                 == self.continuations[3].idx);
         }
@@ -1482,7 +1485,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     pub proof fn lemma_inv_continuation(self, i: int)
         requires
             self.inv(),
-            self.level - 1 <= i <= C::NR_LEVELS - 1,
+            self.level - 1 <= i < self.guard_level,
         ensures
             self.continuations.contains_key(i),
             self.continuations[i].inv(),
@@ -1492,8 +1495,38 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         C::lemma_page_table_config_constant_properties();
     }
 
+    /// The path of every continuation extends the guard node's path.
+    pub proof fn lemma_cont_path_extends_guard(self, i: int)
+        requires
+            self.inv(),
+            self.level - 1 <= i < self.guard_level,
+        ensures
+            self.continuations[i].path().len() == C::NR_LEVELS - 1 - i,
+            forall|k: int|
+                0 <= k < C::NR_LEVELS - self.guard_level ==> #[trigger] self.continuations[i].path()[k]
+                    == self.continuations[self.guard_level - 1].path()[k],
+            i + 1 < self.guard_level ==> self.continuations[i].path()[C::NR_LEVELS
+                - self.guard_level] == self.continuations[self.guard_level - 1].idx,
+        decreases self.guard_level - i,
+    {
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        self.lemma_inv_continuation(i);
+        if i + 1 < self.guard_level {
+            self.lemma_cont_path_extends_guard(i + 1);
+            let parent = self.continuations[i + 1];
+            assert(self.continuations[i].path() == parent.path().push_tail(parent.idx as int)) by {
+                if i == 2 {
+                } else if i == 1 {
+                } else {
+                    assert(i == 0);
+                }
+            }
+        }
+    }
+
     pub open spec fn view_mappings(self) -> Set<Mapping> {
-        self.continuations.filter_keys(|k| self.level - 1 <= k < C::NR_LEVELS).map_values(
+        self.continuations.filter_keys(|k| self.level - 1 <= k < self.guard_level).map_values(
             |cont: CursorContinuation<'rcu, C>| cont.view_mappings(),
         ).values().flatten()
     }
@@ -1506,7 +1539,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             forall|m: Mapping| #[trigger]
                 self.view_mappings().contains(m) ==> exists|i: int|
                     #![trigger self.continuations[i]]
-                    self.level - 1 <= i < C::NR_LEVELS
+                    self.level - 1 <= i < self.guard_level
                         && self.continuations[i].view_mappings().contains(m),
     {
         broadcast use vstd::map_lib::group_map_properties;
@@ -1516,7 +1549,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     pub broadcast proof fn lemma_view_mappings_intro(self, m: Mapping, i: int)
         requires
             1 <= self.level <= C::NR_LEVELS,
-            self.level - 1 <= i < C::NR_LEVELS,
+            self.level - 1 <= i < self.guard_level,
             self.continuations.contains_key(i),
             #[trigger] self.continuations[i].view_mappings().contains(m),
         ensures
@@ -1524,14 +1557,15 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     {
         broadcast use vstd::map_lib::group_map_properties;
 
-        let filtered = self.continuations.filter_keys(|k| self.level - 1 <= k < C::NR_LEVELS);
+        let filtered = self.continuations.filter_keys(|k| self.level - 1 <= k < self.guard_level);
         let mapped = filtered.map_values(|cont: CursorContinuation<'rcu, C>| cont.view_mappings());
         let values = mapped.values();
         assert(values.contains(mapped[i]));
     }
 
+    /// The guard node's subtree, with the cursor's path put back together.
     pub open spec fn as_page_table_owner(self) -> PageTableOwner<C> {
-        self.restore_to_level(C::NR_LEVELS).as_page_table_owner()
+        self.restore_to_level(self.guard_level).as_page_table_owner()
     }
 
     /// Reassembles the cursor chain through an actual page-table level.
@@ -1990,7 +2024,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     pub open spec fn path_metaregion_sound(self, regions: MetaRegionOwners) -> bool {
         forall|i: int|
             #![trigger self.continuations[i]]
-            self.level - 1 <= i < C::NR_LEVELS ==> self.continuations[i].entry_own.metaregion_sound(
+            self.level - 1 <= i < self.guard_level ==> self.continuations[i].entry_own.metaregion_sound(
                 regions,
             )
     }
@@ -2013,6 +2047,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.inv(),
             self.metaregion_sound(regions0),
             self.level == other.level,
+            self.guard_level == other.guard_level,
             self.continuations =~= other.continuations,
             OwnerSubtree::implies(
                 PageTableOwner::<C>::metaregion_sound_pred(regions0),
@@ -2026,7 +2061,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         let f = PageTableOwner::metaregion_sound_pred(regions0);
         let g = PageTableOwner::metaregion_sound_pred(regions1);
 
-        assert forall|i: int| #![auto] self.level - 1 <= i < C::NR_LEVELS implies {
+        assert forall|i: int| #![auto] self.level - 1 <= i < self.guard_level implies {
             other.continuations[i].map_children(g)
         } by {
             reveal(CursorContinuation::map_children);
@@ -2047,7 +2082,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             assert forall|i: int|
                 #![trigger other.continuations[i]]
                 self.level - 1 <= i
-                    < C::NR_LEVELS implies other.continuations[i].entry_own.metaregion_sound(
+                    < self.guard_level implies other.continuations[i].entry_own.metaregion_sound(
                 regions1,
             ) by {
                 let eo = self.continuations[i].entry_own;
@@ -2151,7 +2186,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.metaregion_sound(regions),
-            self.level - 1 <= i < C::NR_LEVELS,
+            self.level - 1 <= i < self.guard_level,
         ensures
             self.continuations[i].entry_own.metaregion_sound(regions),
     {
@@ -2283,7 +2318,7 @@ pub proof fn lemma_view_in_vaddr_range<'rcu, C: PageTableConfig>(owner: &CursorO
         &&& m.va_range.end <= page_table_managed_end_spec::<C>()
     } by {
         let i = choose|i: int|
-            owner.level - 1 <= i < C::NR_LEVELS && (
+            owner.level - 1 <= i < owner.guard_level && (
             #[trigger] owner.continuations[i]).view_mappings().contains(m);
         let cont = owner.continuations[i];
         let j = choose|j: int|
@@ -2293,6 +2328,19 @@ pub proof fn lemma_view_in_vaddr_range<'rcu, C: PageTableConfig>(owner: &CursorO
         let child = PageTableOwner(cont.children[j].unwrap());
         let p = cont.path().push_tail(j);
         let pidx = p[0] as int;
+        // The top-level index of the path is in the configured range: above
+        // the guard node it is the prefix's, and at the root the
+        // invariant bounds it.
+        owner.lemma_inv_continuation(i);
+        owner.lemma_cont_path_extends_guard(i);
+        cont.path().lemma_push_tail_index(j);
+        if owner.guard_level < C::NR_LEVELS {
+            lemma_page_table_managed_index_bounds::<C>(owner.prefix);
+            assert(p[0] == cont.path()[0]);
+            assert(cont.path()[0] == owner.continuations[owner.guard_level - 1].path()[0]);
+        } else if i + 1 < owner.guard_level {
+            assert(p[0] == cont.path()[0]);
+        }
         child.lemma_view_rec_top_index_va_bound(p, m, end);
         lemma_mul_inequality(
             C::TOP_LEVEL_INDEX_RANGE.start as int,
@@ -2347,14 +2395,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
 
 impl<'rcu, C: PageTableConfig> Inv for Cursor<'rcu, C> {
     open spec fn inv(self) -> bool {
-        // `level <= guard_level + 1` (not `<= guard_level`) admits the
-        // transient "popped one above the guard" state: `pop_level` at
-        // `level == guard_level` legitimately yields `level == guard_level
-        // + 1` (real Rust does not panic there — the guard-node lock slot
-        // is still `Some`). The next `pop_level` on such a cursor reads a
-        // `None` path slot (`level > guard_level`, by `wf`) and diverges,
-        // so the state never propagates further.
-        &&& 1 <= self.level <= self.guard_level + 1
+        &&& 1 <= self.level <= self.guard_level
         &&& self.guard_level <= C::NR_LEVELS
         &&& self.va >= self.barrier_va.start
         &&& self.va % PAGE_SIZE == 0
@@ -2384,10 +2425,7 @@ impl<'rcu, C: PageTableConfig> OwnerOf for Cursor<'rcu, C> {
         // `path` holds lock guards only for levels in `[self.level,
         // self.guard_level]` (see the `Cursor.path` doc comment and
         // `locking.rs`: `lock_range` only locks the subtree rooted at
-        // `guard_level`). The ghost `continuations` chain still extends above
-        // `guard_level` up to the root, but those ancestor nodes are NOT
-        // locked, so their `path` slots are `None` and are not tied to a
-        // continuation guard.
+        // `guard_level`), the same levels as the ghost `continuations`.
         &&& self.level <= 4 <= C::NR_LEVELS ==> {
             &&& 4 <= self.guard_level ==> {
                 &&& self.path[3] is Some

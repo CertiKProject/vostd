@@ -184,7 +184,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             new_va % C::BASE_PAGE_SIZE == 0,
             vaddr_leading_part_spec::<C>(new_va) == vaddr_leading_part_spec::<C>(old(self).prefix),
             forall|i: int|
-                old(self).level <= i < C::NR_LEVELS ==> (#[trigger] pte_index_spec::<C>(
+                old(self).level <= i < old(self).guard_level ==> (#[trigger] pte_index_spec::<C>(
                     new_va,
                     (i + 1) as PagingLevel,
                 )) == old(self).continuations[i].idx,
@@ -207,11 +207,11 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         old_self.lemma_barrier_va_bounds(new_va);
         old_self.lemma_locked_range_vaddr_prefix_match(new_va);
         assert(self.continuations[self.level - 1].inv());
-        assert forall|lv: PagingLevel| self.level <= lv <= C::NR_LEVELS implies (
+        assert forall|lv: PagingLevel| self.level <= lv <= self.guard_level implies (
         #[trigger] pte_index_spec::<C>(new_va, lv)) == self.continuations[lv - 1].idx by {
             if self.level < lv {
                 let i = lv - 1;
-                assert(old(self).level <= i < C::NR_LEVELS);
+                assert(old(self).level <= i < old(self).guard_level);
                 assert(pte_index_spec::<C>(new_va, (i + 1) as PagingLevel) == old(
                     self,
                 ).continuations[i].idx);

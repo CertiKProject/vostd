@@ -1327,8 +1327,6 @@ impl<C: PageTableConfig> PageTable<C> {
                 &&& r.unwrap().0.va < r.unwrap().0.barrier_va.end
                 &&& r.unwrap().0.va == va.start
                 &&& r.unwrap().0.barrier_va == *va
-                &&& r.unwrap().1@.as_page_table_owner() == owner
-                &&& r.unwrap().1@.continuations[C::NR_LEVELS - 1].path() == owner.0.value().path
             },
             !Cursor::<C>::cursor_new_success_conditions(*va) ==> r is Err,
             forall|idx: int| #![trigger final(regions).slot_owners[idx].paths_in_pt]

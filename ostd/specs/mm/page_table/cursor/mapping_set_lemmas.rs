@@ -199,7 +199,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         assert forall|m: Mapping| filtered.contains(m) implies subtree_mappings.contains(m) by {
             // m is in self.view_mappings() and subtree_va <= m.va_range.start < subtree_va + size
             let i = choose|i: int|
-                self.level - 1 <= i < C::NR_LEVELS
+                self.level - 1 <= i < self.guard_level
                     && #[trigger] self.continuations[i].view_mappings().contains(m);
 
             let cont_i = self.continuations[i];
@@ -282,7 +282,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            self.level - 1 <= lvl < C::NR_LEVELS,
+            self.level - 1 <= lvl < self.guard_level,
         ensures
             vaddr::<C>(self.continuations[lvl].path().push_tail(self.continuations[lvl].idx as int))
                 + vaddr_leading_part_spec::<C>(self.cur_va()) <= self.cur_va(),
@@ -309,9 +309,22 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         let cont = self.continuations[lvl];
         let child_path = cont.path().push_tail(cont.idx as int);
         assert(child_path.len() == C::NR_LEVELS - lvl);
+        self.lemma_barrier_va_bounds(self.va);
+        self.lemma_cont_path_extends_guard(lvl);
         assert forall|k: int| 0 <= k < child_path.len() implies #[trigger] child_path[k]
             == pte_index_spec::<C>(self.cur_va(), (C::NR_LEVELS - k) as PagingLevel) by {
             lemma_pte_index_bound::<C>(self.cur_va(), (C::NR_LEVELS - k) as PagingLevel);
+            if k < C::NR_LEVELS - self.guard_level {
+                // Above the guard node, the path is the prefix's.
+                let i = C::NR_LEVELS - k - 1;
+                assert((i + 1) as PagingLevel == (C::NR_LEVELS - k) as PagingLevel);
+                assert(pte_index_spec::<C>(self.va, (i + 1) as PagingLevel) == pte_index_spec::<C>(
+                    self.prefix,
+                    (i + 1) as PagingLevel,
+                ));
+                assert(child_path[k] == cont.path()[k]);
+                assert(cont.path()[k] == self.continuations[self.guard_level - 1].path()[k]);
+            }
         };
         lemma_vaddr_path_aligned::<C>(child_path, self.cur_va());
         lemma_vaddr_of_eq_int::<C>(child_path);
@@ -519,7 +532,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            self.level - 1 < lvl < C::NR_LEVELS,
+            self.level - 1 < lvl < self.guard_level,
         ensures
             ({
                 let subtree_va = vaddr::<C>(self.cur_subtree().value().path);
@@ -584,7 +597,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            self.level - 1 < i < C::NR_LEVELS,
+            self.level - 1 < i < self.guard_level,
             0 <= j < NR_ENTRIES,
             j != self.continuations[i].idx,
             self.continuations[i].children[j] is Some,
@@ -632,7 +645,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         // m comes from some continuation level i
 
         let i = choose|i: int|
-            self.level - 1 <= i < C::NR_LEVELS
+            self.level - 1 <= i < self.guard_level
                 && #[trigger] self.continuations[i].view_mappings().contains(m);
 
         let cont_i = self.continuations[i];
@@ -677,10 +690,11 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             old_self.in_barrier_va(),
             new_self.inv(),
             old_self.level == new_self.level,
+            old_self.guard_level == new_self.guard_level,
             old_self.continuations[old_self.level - 1] == old_cont,
             new_self.continuations[new_self.level - 1] == new_cont,
             forall|i: int|
-                old_self.level <= i < C::NR_LEVELS ==> old_self.continuations[i]
+                old_self.level <= i < old_self.guard_level ==> old_self.continuations[i]
                     == new_self.continuations[i],
         ensures
             new_self.view_mappings() == (old_self.view_mappings() - old_cont.view_mappings()).union(
@@ -701,7 +715,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         old_self.view_mappings().contains(m) && !old_cont.view_mappings().contains(m))
             || new_cont.view_mappings().contains(m)) by {
             let i = choose|i: int|
-                level - 1 <= i < C::NR_LEVELS
+                level - 1 <= i < new_self.guard_level
                     && #[trigger] new_self.continuations[i].view_mappings().contains(m);
             // i == level - 1: new_self.continuations[level-1] == new_cont, so the
             // existential is witnessed by new_cont.view_mappings().contains(m).
@@ -733,33 +747,33 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
         ensures
-            self.as_page_table_owner().view_rec(self.continuations[C::NR_LEVELS - 1].path())
+            self.as_page_table_owner().view_rec(self.continuations[self.guard_level - 1].path())
                 == self.view_mappings(),
             self.as_page_table_owner().0.inv(),
-            self.as_page_table_owner().0.level() == self.continuations[C::NR_LEVELS - 1].tree_level,
+            self.as_page_table_owner().0.level() == self.continuations[self.guard_level - 1].tree_level,
             self.as_page_table_owner().pt_inv(),
     {
         C::lemma_paging_consts_properties();
-        self.lemma_restore_to_level(C::NR_LEVELS);
-        let root = self.restore_to_level(C::NR_LEVELS);
+        self.lemma_restore_to_level(self.guard_level);
+        let root = self.restore_to_level(self.guard_level);
         root.as_subtree_inv();
         root.as_page_table_owner_pt_inv();
         root.as_page_table_owner_preserves_view_mappings();
         broadcast use CursorOwner::group_lemmas;
 
         assert forall|m: Mapping|
-            self.view_mappings_through(C::NR_LEVELS).contains(m)
+            self.view_mappings_through(self.guard_level).contains(m)
                 == #[trigger] self.view_mappings().contains(m) by {
-            self.lemma_view_mappings_through_contains(C::NR_LEVELS, m);
-            if self.view_mappings_through(C::NR_LEVELS).contains(m) {
+            self.lemma_view_mappings_through_contains(self.guard_level, m);
+            if self.view_mappings_through(self.guard_level).contains(m) {
                 let i = choose|i: int|
-                    self.level - 1 <= i < C::NR_LEVELS
+                    self.level - 1 <= i < self.guard_level
                         && #[trigger] self.continuations[i].view_mappings().contains(m);
                 self.lemma_inv_continuation(i);
                 self.lemma_view_mappings_intro(m, i);
             }
         };
-        assert(self.view_mappings_through(C::NR_LEVELS) =~= self.view_mappings());
+        assert(self.view_mappings_through(self.guard_level) =~= self.view_mappings());
     }
 
     /// Every mapping in the cursor view satisfies `Mapping::inv()`.
@@ -773,8 +787,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         C::lemma_page_table_config_constant_properties();
         self.as_page_table_owner_preserves_view_mappings();
         let pto = self.as_page_table_owner();
-        let root_path = self.continuations[C::NR_LEVELS - 1].path();
-        pto.lemma_view_rec_mapping_inv(root_path);
+        let guard_path = self.continuations[self.guard_level - 1].path();
+        pto.lemma_view_rec_mapping_inv(guard_path);
     }
 
     /// Non-overlapping mappings in the cursor view.
@@ -793,20 +807,20 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         C::lemma_page_table_config_constant_properties();
         self.as_page_table_owner_preserves_view_mappings();
         let pto = self.as_page_table_owner();
-        let root_path = self.continuations[C::NR_LEVELS - 1].path();
+        let guard_path = self.continuations[self.guard_level - 1].path();
 
         assert forall|m: Mapping, n: Mapping| #[trigger]
             self@.mappings.contains(m) && #[trigger] self@.mappings.contains(n) && m
                 != n implies m.va_range.end <= n.va_range.start || n.va_range.end
             <= m.va_range.start by {
-            pto.lemma_view_rec_disjoint_vaddrs(root_path, m, n);
+            pto.lemma_view_rec_disjoint_vaddrs(guard_path, m, n);
         };
     }
 
     proof fn lemma_view_mappings_through_contains(self, level: PagingLevel, m: Mapping)
         requires
             self.inv(),
-            self.level <= level <= C::NR_LEVELS,
+            self.level <= level <= self.guard_level,
         ensures
             self.view_mappings_through(level).contains(m) == (exists|i: int|
                 self.level - 1 <= i < level
@@ -823,7 +837,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     proof fn lemma_restore_to_level(self, level: PagingLevel)
         requires
             self.inv(),
-            self.level <= level <= C::NR_LEVELS,
+            self.level <= level <= self.guard_level,
         ensures
             self.restore_to_level(level).inv(),
             self.restore_to_level(level).entry_own == self.continuations[level - 1].entry_own,
@@ -868,7 +882,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            self.level <= i < C::NR_LEVELS,
+            self.level <= i < self.guard_level,
             self.continuations[i].view_mappings().contains(m),
         ensures
             !self.continuations[self.level - 1].view_mappings().contains(m),
