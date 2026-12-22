@@ -134,8 +134,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// The base case is `level > C::NR_LEVELS` (not `== C::NR_LEVELS`) so that
     /// `level == C::NR_LEVELS` itself contributes a non-zero term. This avoids
     /// degenerate behavior at the root: without it, `max_steps` collapses
-    /// to 0 at the root and `push_level` from the root cannot decrease
-    /// (and the popped_too_high `q` at C::NR_LEVELS would dominate `self`).
+    /// to 0 at the root and `push_level` from the root cannot decrease.
     pub open spec fn max_steps_partial(self, level: usize) -> nat
         decreases C::NR_LEVELS + 1 - level,
         when level <= C::NR_LEVELS + 1
@@ -191,7 +190,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         );
 
         let new_level = (self.level - 1) as u8;
-        Self { continuations: new_continuations, level: new_level, popped_too_high: false, ..self }
+        Self { continuations: new_continuations, level: new_level, ..self }
     }
 
     pub proof fn push_level_owner_decreases_steps(self, guard: PageTableGuard<'rcu, C>)
@@ -284,7 +283,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.level > 1,
-            !self.popped_too_high,
             self.level <= self.guard_level,
             self.in_barrier_va(),
             // The current entry is a node (we're descending into it)
@@ -376,7 +374,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.level > 1,
-            !self.popped_too_high,
             self.level <= self.guard_level,
             self.in_barrier_va(),
             self.only_current_locked(guards),
@@ -492,7 +489,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             child,
         ));
 
-        self.popped_too_high = false;
 
         self.level = (self.level - 1) as u8;
     }
@@ -505,20 +501,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.level - 1,
         );
         let new_level = (self.level + 1) as u8;
-        let popped_too_high = if new_level > self.guard_level {
-            true
-        } else {
-            false
-        };
-        (
-            Self {
-                continuations: new_continuations,
-                level: new_level,
-                popped_too_high: popped_too_high,
-                ..self
-            },
-            guard,
-        )
+        (Self { continuations: new_continuations, level: new_level, ..self }, guard)
     }
 
     /// Popping a level keeps the cursor's structural invariant: the child
@@ -527,7 +510,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     pub proof fn lemma_pop_level_owner_inv(self)
         requires
             self.inv(),
-            self.level < C::NR_LEVELS,
+            self.level < self.guard_level,
         ensures
             self.pop_level_owner().0.inv(),
     {
@@ -560,8 +543,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     pub proof fn pop_level_owner_preserves_invs(self, guards: Guards, regions: MetaRegionOwners)
         requires
             self.inv(),
-            self.level < C::NR_LEVELS,
-            self.level <= self.guard_level,
+            self.level < self.guard_level,
             self.children_not_locked(guards),
             self.nodes_locked(guards),
             self.metaregion_sound(regions),
@@ -613,7 +595,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             Self {
                 va: (nat_align_down(self.va as nat, page_size::<C>(self.level) as nat)
                     + page_size::<C>(self.level)) as Vaddr,
-                popped_too_high: false,
                 ..self
             }
         } else if self.index() + 1 < NR_ENTRIES {
@@ -627,7 +608,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             // Preserve lower address bits and the former address-word wrapping semantics.
             Self {
                 va: (self.va + page_size::<C>(C::NR_LEVELS)) as Vaddr,
-                popped_too_high: false,
                 ..self
             }
         }
@@ -638,7 +618,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.inv(),
             self.level <= C::NR_LEVELS,
             self.in_barrier_va(),
-            !self.popped_too_high,
         ensures
             self.move_forward_owner_spec().va > self.va,
     {
@@ -650,84 +629,11 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         lemma_nat_align_down_sound(self.va as nat, page_size::<C>(self.level) as nat);
     }
 
-    pub proof fn lemma_move_forward_not_popped_too_high(self)
-        requires
-            self.inv(),
-            self.level <= C::NR_LEVELS,
-            self.in_barrier_va(),
-        ensures
-            !self.move_forward_owner_spec().popped_too_high,
-        decreases C::NR_LEVELS - self.level,
-    {
-        C::lemma_paging_consts_properties();
-        C::lemma_page_table_config_constant_properties();
-        reveal(PageTableOwner::pt_inv_at_depth);
-        if self.level == self.guard_level && self.index() + 1 == NR_ENTRIES {
-            return;
-        }
-        if self.index() + 1 >= NR_ENTRIES && self.level < C::NR_LEVELS {
-            self.lemma_pop_level_owner_inv();
-            self.pop_level_owner().0.lemma_move_forward_not_popped_too_high();
-        }
-    }
-
-    proof fn lemma_move_forward_owner_popped_too_high_decreases(self)
-        requires
-            self.inv(),
-            self.level <= C::NR_LEVELS,
-            self.in_barrier_va(),
-            self.popped_too_high,
-            self.continuations[C::NR_LEVELS - 1].idx + 1 < NR_ENTRIES,
-        ensures
-            self.move_forward_owner_spec().max_steps() + Self::max_steps_subtree(
-                self.level as usize,
-            ) <= self.max_steps(),
-        decreases C::NR_LEVELS - self.level,
-    {
-        C::lemma_paging_consts_properties();
-        C::lemma_page_table_config_constant_properties();
-        reveal(PageTableOwner::pt_inv_at_depth);
-        let l = self.level as usize;
-        let st_l = Self::max_steps_subtree(l) as int;
-
-        if self.level == self.guard_level && self.index() + 1 == NR_ENTRIES {
-            self.lemma_move_forward_guard_end();
-            return;
-        }
-        if self.index() + 1 < NR_ENTRIES {
-            // Case A: advance via inc_index().zero_below_level().
-            // (Mirror of subcase A in the main lemma's case 2b.)
-            let inc = self.inc_index();
-
-            let new_state = inc.zero_below_level();
-
-            new_state.lemma_max_steps_partial_eq(self, (self.level + 1) as usize);
-            let self_idx = self.continuations[self.level - 1].idx as int;
-            vstd::arithmetic::mul::lemma_mul_is_distributive_add(
-                st_l,
-                NR_ENTRIES - self_idx - 2,
-                1,
-            );
-
-        } else if self.level < C::NR_LEVELS {
-            let popped2 = self.pop_level_owner().0;
-            let lp1 = (self.level + 1) as usize;
-            popped2.lemma_max_steps_partial_eq(self, lp1);
-
-            assert(Self::max_steps_subtree(l) * 0nat == 0) by (nonlinear_arith);
-            popped2.lemma_move_forward_owner_popped_too_high_decreases();
-
-        } else {
-            assert(false);
-        }
-    }
-
     pub proof fn lemma_move_forward_owner_decreases_steps(self)
         requires
             self.inv(),
             self.level <= C::NR_LEVELS,
             self.in_barrier_va(),
-            !self.popped_too_high,
         ensures
             self.move_forward_owner_spec().max_steps() + Self::max_steps_subtree(
                 self.level as usize,
@@ -768,13 +674,8 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
 
             assert(Self::max_steps_subtree(l) * 0nat == 0) by (nonlinear_arith);
 
-            if !popped.popped_too_high {
-                self.lemma_pop_level_owner_inv();
-                popped.lemma_move_forward_owner_decreases_steps();
-
-            } else {
-                popped.lemma_move_forward_owner_popped_too_high_decreases();
-            }
+            self.lemma_pop_level_owner_inv();
+            popped.lemma_move_forward_owner_decreases_steps();
         } else {
             assert(false);
         }
@@ -787,7 +688,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.inv(),
             self.level <= C::NR_LEVELS,
             self.in_barrier_va(),
-            !self.popped_too_high,
         ensures
             self.move_forward_owner_spec().va == self@.align_up_spec(
                 page_size::<C>(self.level),
@@ -808,14 +708,9 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         assert(self.level < C::NR_LEVELS);
         let popped = self.pop_level_owner().0;
         assert(self.move_forward_owner_spec().va == popped.move_forward_owner_spec().va);
-        if !popped.popped_too_high {
-            self.lemma_pop_level_owner_inv();
-            popped.lemma_move_forward_va_is_align_up();
-            popped.lemma_va_plus_page_size_no_overflow(popped.level);
-        } else {
-            popped.inc_and_zero_increases_va();
-            popped.lemma_inc_index_va();
-        }
+        self.lemma_pop_level_owner_inv();
+        popped.lemma_move_forward_va_is_align_up();
+        popped.lemma_va_plus_page_size_no_overflow(popped.level);
 
         self.lemma_va_plus_page_size_no_overflow(self.level);
         lemma_page_size_next::<C>(self.level);
@@ -1006,7 +901,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.level > 1,
-            !self.popped_too_high,
             self.level <= self.guard_level,
             self.in_barrier_va(),
             self.only_current_locked(guards),

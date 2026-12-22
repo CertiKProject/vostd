@@ -69,8 +69,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// Replace the huge current mapping with the proven view of its split subtree.
     pub proof fn lemma_split_current_mappings(self, old: Self)
         requires
-            !self.popped_too_high,
-            !old.popped_too_high,
             self.inv(),
             old.inv(),
             self.in_barrier_va(),
@@ -201,7 +199,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            !self.popped_too_high,
             self.metaregion_sound(regions),
             // cursor level and structural fields unchanged
             self.level == other.level,
@@ -209,7 +206,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.va == other.va,
             self.barrier_va == other.barrier_va,
             self.prefix == other.prefix,
-            self.popped_too_high == other.popped_too_high,
             // higher-level continuations unchanged
             forall|i: int|
                 self.level <= i < C::NR_LEVELS ==> #[trigger] self.continuations[i]
@@ -308,7 +304,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             // "higher continuations unchanged", the root continuation's
             // isolation clauses are preserved.
             self.in_barrier_va(),
-            !self.popped_too_high,
             forall|j: int|
                 0 <= j < NR_ENTRIES && j != owner0.continuations[owner0.level - 1].idx ==> (
                 #[trigger] self.continuations[self.level - 1].children[j])
@@ -318,7 +313,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.barrier_va == owner0.barrier_va,
             self.guard_level == owner0.guard_level,
             self.prefix == owner0.prefix,
-            self.popped_too_high == owner0.popped_too_high,
             // Higher-level continuations unchanged
             forall|i: int|
                 self.level <= i < C::NR_LEVELS ==> #[trigger] self.continuations[i]
@@ -502,7 +496,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            !self.popped_too_high,
             self.va <= new_va <= self.barrier_va.end,
             new_va % C::BASE_PAGE_SIZE == 0,
             vaddr_leading_part_spec::<C>(new_va) == vaddr_leading_part_spec::<C>(self.va),

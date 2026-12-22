@@ -691,7 +691,6 @@ pub open spec fn locked_subtree_ready<'rcu, C: PageTableConfig>(
             &&& final(cursor_own).barrier_va == old(cursor_own).barrier_va
             &&& final(cursor_own).prefix == old(cursor_own).prefix
             &&& final(cursor_own).view_mappings() == old(cursor_own).view_mappings()
-            &&& final(cursor_own).popped_too_high == false
             &&& 1 <= final(cursor_own).level <= C::NR_LEVELS
             &&& final(cursor_own).continuations.dom().contains(final(cursor_own).level - 1)
             &&& final(cursor_own).continuations[final(cursor_own).level - 1].inv()
@@ -1576,6 +1575,7 @@ pub proof fn lemma_pt_complete_in_range_unroll<C: PageTableConfig>(
 
 /// A node whose whole span lies in the range is complete: every slot is
 /// visited, all the way down.
+#[verifier::spinoff_prover]
 pub proof fn lemma_pt_complete_in_range_covering<C: PageTableConfig>(
     t: OwnerSubtree<C>,
     node_va: int,
@@ -1613,33 +1613,33 @@ pub proof fn lemma_pt_complete_in_range_covering<C: PageTableConfig>(
         };
         let depth = (INC_LEVELS - t.level()) as nat;
         assert(depth > 0);
-        // Proved under the goal so the instantiation lands on
-        // `pt_complete_at`'s own trigger.
-        assert(PageTableOwner(t).pt_complete_at(depth)) by {
-            reveal_with_fuel(PageTableOwner::pt_complete_at, 2);
-            assert forall|i: int|
-                #![trigger t.has_child(i)]
-                0 <= i < NR_ENTRIES implies t.has_child(i) && PageTableOwner(
-                    t.child(i),
-                ).pt_complete_at((depth - 1) as nat) by {
-                lemma_pt_complete_in_range_unroll(t, node_va, va_start, va_end, i);
-                let cva = node_va + i * ps;
-                assert(va_start <= cva) by {
-                    lemma_mul_nonnegative(i, ps);
-                };
-                assert(cva + ps <= va_end) by {
-                    lemma_mul_inequality(i + 1, NR_ENTRIES as int, ps);
-                    lemma_mul_is_distributive_add_other_way(ps, i, 1);
-                };
-                let c = t.child(i);
-                if c.value().is_node() {
-                    assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(c.value(), c.level()));
-                    assert(c.value().node().level() + 1 == level);
-                }
-                lemma_pt_complete_in_range_covering(c, cva, cva, cva + ps);
-                assert(c.level() == t.level() + 1);
-                assert(PageTableOwner(c).pt_complete_at((depth - 1) as nat));
+        assert forall|i: int|
+            #![trigger t.has_child(i)]
+            0 <= i < NR_ENTRIES implies t.has_child(i) && PageTableOwner(
+                t.child(i),
+            ).pt_complete_at((depth - 1) as nat) by {
+            lemma_pt_complete_in_range_unroll(t, node_va, va_start, va_end, i);
+            let cva = node_va + i * ps;
+            assert(va_start <= cva) by {
+                lemma_mul_nonnegative(i, ps);
+            };
+            assert(cva + ps <= va_end) by {
+                lemma_mul_inequality(i + 1, NR_ENTRIES as int, ps);
+                lemma_mul_is_distributive_add_other_way(ps, i, 1);
+            };
+            let c = t.child(i);
+            if c.value().is_node() {
+                assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(c.value(), c.level()));
+                assert(c.value().node().level() + 1 == level);
             }
+            lemma_pt_complete_in_range_covering(c, cva, cva, cva + ps);
+            assert(c.level() == t.level() + 1);
+            assert((INC_LEVELS - c.level()) as nat == (depth - 1) as nat);
+        }
+        // One unfolding of `pt_complete_at` at a positive depth is exactly
+        // the fact just proved.
+        assert(PageTableOwner(t).pt_complete_at(depth)) by {
+            reveal_with_fuel(PageTableOwner::pt_complete_at, 1);
         }
     }
 }

@@ -951,7 +951,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 owner.nodes_locked(*guards),
                 guards.cells_wf(owner.cells),
                 owner.metaregion_sound(*regions),
-                !owner.popped_too_high,
                 old(owner)@.cur_va == old(self).va,
                 !split_huge ==> !split_happened,
                 !split_happened ==> owner@.mappings == old(owner)@.mappings,
@@ -1165,7 +1164,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                                 CursorOwner::node_unlocked(*guards, owner.barrier_va),
                             );
                             owner.lemma_move_forward_increases_va();
-                            owner.lemma_move_forward_not_popped_too_high();
                             let ghost subtree = owner.cur_subtree();
                             owner.lemma_inv_continuation(owner.level - 1);
                             owner.continuations[owner.level - 1].lemma_pt_inv_children_unroll(
@@ -1219,7 +1217,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                     let ghost cur_slot_size = page_size::<C>(self.level);
                     proof {
                         owner.lemma_move_forward_increases_va();
-                        owner.lemma_move_forward_not_popped_too_high();
                         let ghost subtree = owner.cur_subtree();
                         PageTableOwner(subtree).lemma_view_rec_absent_empty(subtree.value().path);
                         owner.lemma_cur_subtree_eq_filtered_mappings();
@@ -1422,7 +1419,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                     cont,
                 ));
                 owner.va = self.va;
-                owner.popped_too_high = false;
                 assert(*owner == before_clamp.set_va_in_node(self.va));
                 reveal(CursorContinuation::map_children);
                 reveal(CursorOwner::path_metaregion_sound);
@@ -1495,6 +1491,53 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
         if !self.barrier_va.contains(&va) {
             return Err(PageTableError::InvalidVaddr(va));
         }
+        proof {
+            owner.lemma_barrier_va_bounds(va);
+            owner.lemma_locked_range_span();
+        }
+
+        // FIXME: Maintain the `self.barrier_va.contains(self.va)` invariant:
+        // <https://github.com/asterinas/asterinas/pull/2613>.
+        if self.va == self.barrier_va.end {
+            #[verus_spec(
+                invariant
+                    owner.inv(),
+                    self.inv(),
+                    self.wf(*owner),
+                    regions.inv(),
+                    owner.children_not_locked(*guards),
+                    owner.nodes_locked(*guards),
+                    guards.cells_wf(owner.cells),
+                    owner.metaregion_sound(*regions),
+                    self.barrier_va.start <= va < self.barrier_va.end,
+                    va % PAGE_SIZE == 0,
+                    self.va == old(self).va,
+                    self.barrier_va == old(self).barrier_va,
+                    self.guard_level == old(self).guard_level,
+                    owner.prefix == old(owner).prefix,
+                    owner.barrier_va == old(owner).barrier_va,
+                decreases self.guard_level - self.level,
+            )]
+            while self.level < self.guard_level {
+                #[verus_spec(with Tracked(owner), Tracked(regions), Tracked(guards))]
+                self.pop_level();
+            }
+            self.va = va;
+            proof {
+                C::lemma_paging_consts_properties();
+                C::lemma_page_table_config_constant_properties();
+                owner.lemma_barrier_va_bounds(va);
+                owner.lemma_locked_range_vaddr_prefix_match(va);
+                owner.tracked_set_vaddr_in_node(va);
+                assert(owner.children_not_locked(*guards) && owner.metaregion_sound(*regions))
+                    by {
+                    reveal(CursorContinuation::map_children);
+                    reveal(CursorOwner::path_metaregion_sound);
+                };
+            }
+            return Ok(());
+        }
+        // debug_assert!(self.barrier_va.contains(&self.va));
         #[verus_spec(
             invariant
                 owner.inv(),
@@ -1505,20 +1548,12 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 owner.nodes_locked(*guards),
                 guards.cells_wf(owner.cells),
                 owner.metaregion_sound(*regions),
+                owner.in_locked_range(),
                 self.barrier_va.start <= va < self.barrier_va.end,
                 va % PAGE_SIZE == 0,
-                allowed_to_panic_if(old(self).jump_panic_condition(va)),
                 self.va == old(self).va,
                 self.barrier_va == old(self).barrier_va,
                 self.guard_level == old(self).guard_level,
-                old(self).level <= self.level,
-                // Structural accumulator: every guard-level node already
-                // popped past failed to contain `va`.
-                forall|k: PagingLevel|
-                    #![trigger old(self).jump_node_holds(k, va)]
-                    old(self).level <= k < self.level && k <= self.guard_level ==> !old(
-                        self,
-                    ).jump_node_holds(k, va),
             decreases C::NR_LEVELS - self.level,
         )]
         loop {
@@ -1528,10 +1563,10 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             }
             let node_size = page_size::<C>(self.level + 1);
             let node_start = self.va.align_down(node_size);
-
-            if self.level <= self.guard_level && node_start <= va && va - node_start < node_size {
+            // If the address is within the current node, we can jump directly.
+            // Note that `node_start + node_size` may overflow.
+            if node_start <= va && va - node_start < node_size {
                 proof {
-                    assert(old(self).jump_node_holds(self.level, va));
                     owner.lemma_barrier_va_bounds(va);
                     owner.lemma_locked_range_span();
                     lemma_page_size_ge_base::<C>((self.level + 1) as PagingLevel);
@@ -1556,7 +1591,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 proof {
                     C::lemma_paging_consts_properties();
                     C::lemma_page_table_config_constant_properties();
-                    // At level == C::NR_LEVELS the quantifier in set_va_in_node is vacuous.
                     if self.level < C::NR_LEVELS as PagingLevel {
                         lemma_same_node_pte_indices_match::<C>(va, old_va, node_start, self.level);
                     }
@@ -1578,8 +1612,10 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 return Ok(());
             }
             proof {
-                if self.level <= self.guard_level && self.level >= C::NR_LEVELS as PagingLevel {
-                    owner.lemma_in_node_holds_at_top(self.va, va, node_size);
+                // The guard node contains every barrier address, so the
+                // search never needs to pop from the guard level.
+                if self.level == self.guard_level {
+                    owner.lemma_jump_target_in_guard_node(va);
                 }
             }
             #[verus_spec(with Tracked(owner), Tracked(regions), Tracked(guards))]
@@ -1620,7 +1656,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             old(guards).cells_wf(old(owner).cells),
             old(owner).metaregion_sound(*old(regions)),
             old(owner).in_barrier_va(),
-            !old(owner).popped_too_high,
         ensures
             final(owner).inv(),
             final(self).wf(*final(owner)),
@@ -1630,7 +1665,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             final(owner).max_steps() < old(owner).max_steps(),
             final(self).barrier_va == old(self).barrier_va,
             final(self).guard_level == old(self).guard_level,
-            !final(owner).popped_too_high,
             final(owner).in_barrier_va() || final(owner).at_or_past_barrier_end(),
             final(owner).children_not_locked(*final(guards)),
             final(owner).nodes_locked(*final(guards)),
@@ -1668,7 +1702,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
         let ghost regions0 = *regions;
         proof {
             owner.lemma_move_forward_owner_decreases_steps();
-            old(owner).lemma_move_forward_not_popped_too_high();
         }
 
         let ghost start_level = self.level;
@@ -1709,7 +1742,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 va < next_va <= va + page_size::<C>(self.level),
                 next_va % page_size::<C>(self.level) == 0,
                 owner.in_barrier_va(),
-                !owner.popped_too_high,
                 owner.children_not_locked(*guards),
                 owner.nodes_locked(*guards),
                 guards.cells_wf(owner.cells),
@@ -1748,7 +1780,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             if owner.index() + 1 == NR_ENTRIES {
                 owner.lemma_move_forward_guard_end();
                 owner.va = next_va;
-                owner.popped_too_high = false;
             } else {
                 owner.do_inc_index_and_zero();
             }
@@ -1820,9 +1851,8 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
     /// - **Correctness**: the ghost owner state restores the continuation of the current page
     ///   table node.
     /// ## Safety
-    /// - It is safe to pop the cursor as long as it is not already at the top level,
-    ///   but if it pops above the guard level, it is not safe to access the page table.
-    ///   This is represented by the "popped too high" flag which must be cleared by the caller.
+    /// - The cursor never pops above its guard node, so it always holds the lock of
+    ///   the node it is in.
     #[verus_spec(
         with Tracked(owner): Tracked<&mut CursorOwner<'rcu, C>>,
              Tracked(regions): Tracked<&mut MetaRegionOwners>,
@@ -1836,13 +1866,8 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             old(owner).nodes_locked(*old(guards)),
             old(guards).cells_wf(old(owner).cells),
             old(owner).metaregion_sound(*old(regions)),
-            old(self).level > old(self).guard_level || old(self).level < C::NR_LEVELS,
-            allowed_to_panic_if(old(self).level > old(self).guard_level),
+            old(self).level < old(self).guard_level,
         ensures
-    // Negation of the panic condition: if `pop_level` returned, the
-    // path slot was `Some`, i.e. `level <= guard_level`.
-
-            old(self).level <= old(self).guard_level,
             final(self).inv(),
             final(self).wf(*final(owner)),
             final(owner).inv(),
@@ -1887,9 +1912,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
                 parent,
             ).remove(owner.level - 1));
             owner.level = (owner.level + 1) as u8;
-            if owner.level > owner.guard_level {
-                owner.popped_too_high = true;
-            }
             guard
         };
 
@@ -1924,7 +1946,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
     /// - **Correctness**: `self.level` decreases by 1, `self.va` is unchanged,
     ///   and abstract mappings are preserved.
     /// - **Correctness**: the ghost owner state creates a new continuation out of the pushed child node.
-    /// - **Liveness**: the `popped_too_high` flag is cleared.
     /// ## Safety
     /// - This function locks the node that it descends to, ensuring that it is free from data races
     ///   until popped.
@@ -1945,7 +1966,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             old(owner).nodes_locked(*guards),
             guards.cells_wf(old(owner).cells),
             old(owner).metaregion_sound(*regions),
-            !old(owner).popped_too_high,
             old(owner).in_barrier_va(),
             guards.lock_held(child_pt.inner.slot_vaddr()),
         ensures
@@ -1997,7 +2017,6 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
             old(self).inv(),
             old(owner).inv(),
             old(owner).in_barrier_va(),
-            !old(owner).popped_too_high,
             old(self).wf(*old(owner)),
             1 <= old(self).level <= C::NR_LEVELS,
             old(self).path[old(self).level - 1] is Some,
@@ -2139,7 +2158,6 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
         requires
             old(self).0.invariants(*old(owner), *old(regions), *old(guards)),
             old(owner).in_barrier_va(),
-            !old(owner).popped_too_high,
             old(owner).cur_entry_owner().is_frame(),
             forall |p: PageProperty| op.requires((p,)),
             forall |pa: Paddr, level: PagingLevel, p_in: PageProperty, p_out: PageProperty,
@@ -2159,7 +2177,6 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
             final(self).0.level == old(self).0.level,
             final(owner).va == old(owner).va,
             final(owner).in_barrier_va(),
-            !final(owner).popped_too_high,
             *final(regions) == *old(regions),
             *final(guards) == *old(guards),
     )]
@@ -2621,7 +2638,6 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                 owner.nodes_locked(*guards),
                 guards.cells_wf(owner.cells),
                 owner.metaregion_sound(*regions),
-                !owner.popped_too_high,
                 owner@ == owner0@.split_while_huge(page_size::<C>(self.0.level)),
                 forall|item: C::Item|
                     #![trigger Self::item_slot_in_regions(item, *old(regions))]
@@ -3725,7 +3741,7 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
     /// # Verified Properties
     /// ## Preconditions
     /// - **Safety Invariants**: the global safety invariants ([`Cursor::invariants`]) must hold,
-    ///   with the owner in the locked range and not `popped_too_high`.
+    ///   with the owner in the locked range.
     /// - **New entry validity**: `new_owner` must be a valid ownership subtree at the
     ///   correct tree level and path, with `new_child.wf(new_owner.value)`.
     /// - **Region tracking**: `new_owner.value` must already satisfy `metaregion_sound`.
@@ -3765,7 +3781,6 @@ impl<'rcu, C: PageTableConfig> CursorMut<'rcu, C> {
                 &&& old(owner).barrier_va.start <= old(owner).cur_va_range().start
                 &&& old(owner).cur_va_range().end <= old(owner).barrier_va.end
             },
-            !old(owner).popped_too_high,
             new_owner.inv(),
             !new_owner.value().is_node(),
             new_owner.level() == old(owner).continuations[old(owner).level - 1].tree_level + 1,

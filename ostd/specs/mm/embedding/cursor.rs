@@ -13,7 +13,7 @@
 //! counterpart, expressed against our model. The expressible parts are:
 //!
 //! - `owner.inv()`, `owner.children_not_locked(guards)`,
-//!   `owner.nodes_locked(guards)`, `!owner.popped_too_high` —
+//!   `owner.nodes_locked(guards)` —
 //!   bundled as `CursorEntry::inv` (entry-side); see [`super::CursorEntry`].
 //! - `owner.in_barrier_va()` — NOT a precondition of `query`, `jump`,
 //!   or `map`: each handles an out-of-range cursor itself (graceful
@@ -124,7 +124,6 @@ pub axiom fn vm_space_cursor_embedded<'a, 'rcu>(
             &&& c.inv()
             &&& c.children_not_locked(g)
             &&& c.nodes_locked(g)
-            &&& !c.popped_too_high
             &&& c.metaregion_sound(*final(regions))
         },
 ;
@@ -167,7 +166,6 @@ pub axiom fn vm_space_cursor_mut_embedded<'a, 'rcu>(
             &&& c.inv()
             &&& c.children_not_locked(g)
             &&& c.nodes_locked(g)
-            &&& !c.popped_too_high
             &&& c.metaregion_sound(*final(regions))
         },
 ;
@@ -208,7 +206,6 @@ pub axiom fn cursor_query_embedded<'rcu>(
         old(owner).children_not_locked(*old(guards)),
         old(owner).nodes_locked(*old(guards)),
         old(owner).metaregion_sound(*old(regions)),
-        !old(owner).popped_too_high,
     ensures
         final(owner).inv(),
         final(owner).barrier_va == old(owner).barrier_va,
@@ -216,7 +213,6 @@ pub axiom fn cursor_query_embedded<'rcu>(
         final(owner).children_not_locked(*final(guards)),
         final(owner).nodes_locked(*final(guards)),
         final(owner).metaregion_sound(*final(regions)),
-        !final(owner).popped_too_high,
         final(regions).slots == old(regions).slots,
         final(regions).parentage == old(regions).parentage,
         res is None ==> forall|i: int|
@@ -260,14 +256,11 @@ pub axiom fn cursor_query_embedded<'rcu>(
 /// Mirror of [`crate::mm::vm_space::Cursor::jump`] /
 /// [`crate::mm::vm_space::CursorMut::jump`].
 ///
-/// Exec requires `invariants(owner, regions, guards)` (which includes
-/// `!owner.popped_too_high`). It does **not** require
-/// `owner.in_barrier_va()`: the exec `requires` was relaxed. A drifted
-/// cursor that cannot be repositioned within the target node aborts the
-/// program (a sound `panic_diverge`, mirroring the real `pop_level`
-/// `unwrap` panic), so an out-of-range cursor is a safety non-issue —
-/// `in_barrier_va` now only governs the success postcondition, and
-/// this proof soundly models the returning path.
+/// Exec requires `invariants(owner, regions, guards)`, which bounds the
+/// cursor's VA by the barrier's end. It does **not** require
+/// `owner.in_barrier_va()`: `jump` handles a cursor at the barrier's end
+/// itself, and only panics on a misaligned target. `in_barrier_va` only
+/// governs the success postcondition.
 pub proof fn lemma_cursor_jump_embedded<'rcu>(
     tracked owner: &mut CursorOwner<'rcu, UserPtConfig>,
     tracked regions: &mut MetaRegionOwners,
@@ -280,7 +273,6 @@ pub proof fn lemma_cursor_jump_embedded<'rcu>(
         old(owner).children_not_locked(*old(guards)),
         old(owner).nodes_locked(*old(guards)),
         old(owner).metaregion_sound(*old(regions)),
-        !old(owner).popped_too_high,
     ensures
         final(owner).inv(),
         final(owner).barrier_va == old(owner).barrier_va,
@@ -288,7 +280,6 @@ pub proof fn lemma_cursor_jump_embedded<'rcu>(
         final(owner).children_not_locked(*final(guards)),
         final(owner).nodes_locked(*final(guards)),
         final(owner).metaregion_sound(*final(regions)),
-        !final(owner).popped_too_high,
         // `jump` repositions the cursor but touches no frame slot — no
         // PTE writes, no leaf clone. Full `slot_owners` preservation,
         // same shape as `find_next`.
@@ -318,7 +309,6 @@ pub axiom fn cursor_mut_map_embedded<'rcu>(
         old(owner).children_not_locked(*old(guards)),
         old(owner).nodes_locked(*old(guards)),
         old(owner).metaregion_sound(*old(regions)),
-        !old(owner).popped_too_high,
         old(tlb_model).inv(),
         // The mapped paddr is page-aligned and in-bounds (these come
         // from a consumed `FrameEntry`'s paddr; `valid_frame_paddr` is
@@ -337,7 +327,6 @@ pub axiom fn cursor_mut_map_embedded<'rcu>(
         final(owner).children_not_locked(*final(guards)),
         final(owner).nodes_locked(*final(guards)),
         final(owner).metaregion_sound(*final(regions)),
-        !final(owner).popped_too_high,
         final(tlb_model).inv(),
         final(regions).slots == old(regions).slots,
         final(regions).parentage == old(regions).parentage,
@@ -391,7 +380,6 @@ pub axiom fn cursor_mut_unmap_embedded<'rcu>(
         old(owner).children_not_locked(*old(guards)),
         old(owner).nodes_locked(*old(guards)),
         old(owner).metaregion_sound(*old(regions)),
-        !old(owner).popped_too_high,
         old(tlb_model).inv(),
     ensures
         final(owner).inv(),
@@ -400,7 +388,6 @@ pub axiom fn cursor_mut_unmap_embedded<'rcu>(
         final(owner).children_not_locked(*final(guards)),
         final(owner).nodes_locked(*final(guards)),
         final(owner).metaregion_sound(*final(regions)),
-        !final(owner).popped_too_high,
         final(tlb_model).inv(),
         final(regions).slots == old(regions).slots,
         final(regions).parentage == old(regions).parentage,

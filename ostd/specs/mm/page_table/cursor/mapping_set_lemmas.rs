@@ -156,7 +156,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// where subtree_va = vaddr::<C>(cur_subtree path).
     pub proof fn lemma_cur_subtree_eq_filtered_mappings_path(self)
         requires
-            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
         ensures
@@ -255,7 +254,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// Uses the shared canonical subtree boundary rather than reconstructing the VA path.
     pub proof fn lemma_cur_subtree_eq_filtered_mappings(self)
         requires
-            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
         ensures
@@ -407,7 +405,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            !self.popped_too_high,
         ensures
             self.level <= self.guard_level,
             self.cur_present(),
@@ -423,7 +420,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            !self.popped_too_high,
             self.cur_entry_owner().is_node() ==> {
                 &&& self.barrier_va.start <= self.cur_va_range().start
                 &&& self.cur_va_range().end <= self.barrier_va.end
@@ -521,7 +517,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// within the VA range of any ancestor continuation's child that the cursor descended through.
     proof fn subtree_va_in_ancestor_range(self, lvl: int)
         requires
-            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             self.level - 1 < lvl < C::NR_LEVELS,

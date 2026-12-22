@@ -509,7 +509,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         target: Mapping,
     )
         requires
-            !owner_before_replace.popped_too_high,
             self.inv(),
             owner_before_replace.inv(),
             owner_before_replace.in_barrier_va(),

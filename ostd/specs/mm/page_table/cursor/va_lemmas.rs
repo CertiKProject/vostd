@@ -64,9 +64,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 self.level - 1,
                 CursorContinuation { idx: pte_index_spec::<C>(new_va, self.level), ..old_cont },
             ),
-            // Repositioning to a concrete in-range VA clears the
-            // transient `popped_too_high` state.
-            popped_too_high: false,
             ..self
         }
     }
@@ -114,7 +111,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// The current subtree starts at the cursor's aligned slot boundary and contains its VA.
     pub proof fn cur_va_in_subtree_range(self)
         requires
-            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
         ensures
@@ -207,7 +203,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         cont.idx = pte_index_spec::<C>(new_va, old_self.level);
         self.continuations.tracked_insert(self.level - 1, cont);
         self.va = new_va;
-        self.popped_too_high = false;
         assert(self.continuations == old_self.continuations.insert(old_self.level - 1, cont));
         old_self.lemma_barrier_va_bounds(new_va);
         old_self.lemma_locked_range_vaddr_prefix_match(new_va);

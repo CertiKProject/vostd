@@ -1042,7 +1042,6 @@ pub tracked struct CursorOwner<'rcu, C: PageTableConfig> {
     pub ghost barrier_va: Range<Vaddr>,
     pub ghost guard_level: PagingLevel,
     pub ghost prefix: Vaddr,
-    pub ghost popped_too_high: bool,
 }
 
 impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
@@ -1062,18 +1061,13 @@ impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
             <= page_table_coverage_end_spec::<
             C,
         >()
-        // End states may retain a cursor level above the guard.
-        &&& self.popped_too_high ==> self.level >= self.guard_level
-        &&& !self.popped_too_high ==> self.level <= self.guard_level
-            || self.at_or_past_barrier_end()
+        // The cursor never ascends above its guard node.
+        &&& self.level <= self.guard_level
         // Below the guard node, the cursor holds all of its range: the slots
         // there are present and their subtrees complete on the range. Slots
         // outside the range, and everything above the guard node, may be
         // absent.
-        &&& self.level <= self.guard_level ==> self.continuations[self.level - 1].complete_in(
-            self.barrier_va,
-            false,
-        )
+        &&& self.continuations[self.level - 1].complete_in(self.barrier_va, false)
         &&& forall|i: int|
             self.level <= i < C::NR_LEVELS ==> {
                 &&& (#[trigger] self.continuations[i]).children[self.continuations[i].idx as int] is None
@@ -1102,13 +1096,12 @@ impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
             < page_table_managed_end_spec::<C>()
         &&& vaddr_leading_part_spec::<C>(self.va) == vaddr_leading_part_spec::<C>(self.prefix)
         &&& vaddr_leading_part_spec::<C>(self.prefix) == page_table_coverage_start_spec::<C>()
-        &&& self.level <= self.guard_level ==> forall|i: int|
+        &&& forall|i: int|
             #![trigger self.continuations[i].idx]
             self.guard_level <= i < C::NR_LEVELS ==> self.continuations[i].idx == pte_index_spec::<
                 C,
             >(self.prefix, (i + 1) as PagingLevel)
-        &&& !self.popped_too_high && (self.in_locked_range() || self.level < self.guard_level)
-            ==> forall|i: int|
+        &&& (self.in_locked_range() || self.level < self.guard_level) ==> forall|i: int|
             self.guard_level <= i < C::NR_LEVELS ==> #[trigger] pte_index_spec::<C>(
                 self.va,
                 (i + 1) as PagingLevel,
@@ -1299,7 +1292,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// the barrier range, so if it is a node the cursor holds its lock cell.
     pub proof fn lemma_cur_entry_overlaps_barrier(self)
         requires
-            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
         ensures
@@ -1400,7 +1392,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 self.level,
                 self.continuations[self.level - 1].inc_index().idx as int,
             ),
-            popped_too_high: false,
             ..self
         }
     }
@@ -1440,7 +1431,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             next as nat,
             page_size::<C>(level) as nat,
         ) as Vaddr);
-        self.popped_too_high = false;
         let tracked mut cont = self.continuations.tracked_remove(self.level - 1);
         cont.do_inc_index();
         self.va = old(self).inc_index().zero_below_level().va;
@@ -1677,7 +1667,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         prop: PageProperty,
     )
         requires
-            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             level == self.level,
@@ -1731,7 +1720,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            !self.popped_too_high,
         ensures
             C::TOP_LEVEL_INDEX_RANGE.start <= pte_index_spec::<C>(self.va, C::NR_LEVELS)
                 < C::TOP_LEVEL_INDEX_RANGE.end,
@@ -1743,7 +1731,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         requires
             self.inv(),
             self.in_barrier_va(),
-            !self.popped_too_high,
         ensures
             self.level <= self.guard_level,
     {
@@ -1776,37 +1763,34 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         lemma_lower_indices_aligned::<C>(self.prefix, self.guard_level);
     }
 
-    pub proof fn lemma_in_node_holds_at_top(self, self_va: Vaddr, va: Vaddr, node_size: usize)
+    /// While the cursor is in its guard node, the guard-level node selected
+    /// by its VA is the guard node, and it contains the whole barrier range.
+    /// So `jump` always finds its target by the guard level.
+    pub proof fn lemma_jump_target_in_guard_node(self, va: Vaddr)
         requires
             self.inv(),
-            self_va == self.va,
-            self.guard_level == C::NR_LEVELS,
-            node_size == page_size::<C>((C::NR_LEVELS + 1) as PagingLevel),
-            self.locked_range().start <= va < self.locked_range().end,
+            self.in_locked_range(),
+            self.barrier_va.start <= va < self.barrier_va.end,
+            va % C::BASE_PAGE_SIZE == 0,
         ensures
-            nat_align_down(self_va as nat, node_size as nat) <= va as nat,
-            (va as nat) - nat_align_down(self_va as nat, node_size as nat) < node_size as nat,
+            nat_align_down(
+                self.va as nat,
+                page_size::<C>((self.guard_level + 1) as PagingLevel) as nat,
+            ) == self.prefix,
+            self.prefix <= va,
+            va - self.prefix < page_size::<C>((self.guard_level + 1) as PagingLevel),
     {
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         self.lemma_locked_range_span();
-        let body_level = (C::NR_LEVELS + 1) as PagingLevel;
-        lemma_page_size_is_pow2_pte_index_bit_offset::<C>(body_level);
-        lemma_page_size_next::<C>(self.guard_level);
-        lemma_usize_shr_is_div(self_va, nr_page_table_coverage_bits_spec::<C>());
-        lemma_fundamental_div_mod(self_va as int, node_size as int);
-        lemma_mul_is_commutative(self_va as int / node_size as int, node_size as int);
-        lemma_nat_align_down_sound(self_va as nat, node_size as nat);
-        assert(nat_align_down(self_va as nat, node_size as nat) == vaddr_leading_part_spec::<C>(
-            self_va,
-        ));
-
-        lemma_vaddr_leading_part_is_align_down::<C>(self_va);
-        lemma_vaddr_leading_part_is_align_down::<C>(self.prefix);
-        lemma_lower_indices_aligned::<C>(self.prefix, body_level);
-        lemma_usize_shr_is_div(self.prefix, nr_page_table_coverage_bits_spec::<C>());
-        lemma_fundamental_div_mod(self.prefix as int, node_size as int);
-        assert(nat_align_down(self_va as nat, node_size as nat) == self.prefix);
+        self.lemma_barrier_va_bounds(va);
+        let ps = page_size::<C>((self.guard_level + 1) as PagingLevel) as int;
+        lemma_page_size_ge_base::<C>((self.guard_level + 1) as PagingLevel);
+        let k = self.prefix as int / ps;
+        lemma_fundamental_div_mod(self.prefix as int, ps);
+        let r = self.va as int - self.prefix as int;
+        vstd::arithmetic::div_mod::lemma_mod_multiples_vanish(k, r, ps);
+        vstd::arithmetic::div_mod::lemma_small_mod(r as nat, ps as nat);
     }
 
     /// Guard-level headroom bounds active slot arithmetic without excluding the final top-level slot.
@@ -1900,7 +1884,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// If the current entry is absent, `!self@.present()`.
     pub proof fn lemma_cur_entry_absent_not_present(self)
         requires
-            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             self.cur_entry_owner().is_absent(),
@@ -1952,7 +1935,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
 
     pub proof fn lemma_cur_entry_frame_present(self)
         requires
-            !self.popped_too_high,
             self.inv(),
             self.in_barrier_va(),
             self.cur_entry_owner().is_frame(),
@@ -2199,7 +2181,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 va as nat,
                 page_size::<C>((C::NR_LEVELS + 1) as PagingLevel) as nat,
             ) as Vaddr,
-            popped_too_high: false,
         }
     }
 
@@ -2228,7 +2209,6 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                 va as nat,
                 page_size::<C>((C::NR_LEVELS + 1) as PagingLevel) as nat,
             ) as Vaddr,
-            popped_too_high: false,
         }
     }
 

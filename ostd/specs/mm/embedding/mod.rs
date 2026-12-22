@@ -258,7 +258,6 @@ impl<'rcu> CursorEntry<'rcu> {
         &&& self.owner.inv()
         &&& self.owner.children_not_locked(self.guards)
         &&& self.owner.nodes_locked(self.guards)
-        &&& !self.owner.popped_too_high
     }
 }
 
