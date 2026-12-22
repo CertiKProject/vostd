@@ -1891,6 +1891,9 @@ impl<'rcu, C: PageTableConfig> Cursor<'rcu, C> {
     )]
     #[verifier::spinoff_prover]
     fn pop_level(&mut self) {
+        hide(CursorContinuation::nodes_in);
+        hide(CursorContinuation::complete_in);
+        hide(CursorContinuation::slot_in_range);
         proof {
             C::lemma_paging_consts_properties();
             C::lemma_page_table_config_constant_properties();

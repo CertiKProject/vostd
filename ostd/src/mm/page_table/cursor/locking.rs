@@ -290,7 +290,20 @@ pub fn lock_range<'rcu, C: PageTableConfig>(
     dfs_acquire_lock(guard, &mut subtree_root, cur_node_va, va.clone());
 
     proof {
-        let tracked (entry_own, children) = locked_subtree.tracked_into_parts();
+        // The cursor keeps only the nodes in its range: another cursor may
+        // lock the others.
+        assert(locked_subtree.inv()) by {
+            cont0.as_page_table_owner_pt_inv();
+        }
+        let ghost depth = (INC_LEVELS - locked_subtree.level()) as nat;
+        let tracked pruned = tracked_prune_to_range(
+            locked_subtree,
+            cur_node_va as int,
+            va.start as int,
+            va.end as int,
+            depth,
+        );
+        let tracked (entry_own, children) = pruned.tracked_into_parts();
         cont.entry_own = entry_own;
         cont.children = children;
         // The cursor keeps only the guard node: the traversal's ancestors
@@ -1459,6 +1472,297 @@ pub open spec fn pt_complete_in_range<C: PageTableConfig>(
                     (depth - 1) as nat,
                 )
             }
+    }
+}
+
+/// Below `t`, only the slots that cover part of `[va_start, va_end)` hold
+/// page-table nodes: a slot outside the range holds at most a non-node entry.
+///
+/// This is what a cursor owns below its guard node. Another cursor may lock
+/// the nodes outside its range, so it holds none of them. It does hold the
+/// entries of the nodes it has locked, so non-node entries outside the range
+/// (e.g. frames from splitting a huge page) are its own.
+pub open spec fn pt_nodes_in_range<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+    depth: nat,
+) -> bool
+    decreases depth,
+{
+    depth > 0 && t.value().is_node() ==> {
+        let ps = page_size::<C>(t.value().node().level()) as int;
+        forall|i: int|
+            #![trigger t.has_child(i)]
+            0 <= i < NR_ENTRIES && t.has_child(i) ==> if (va_start - node_va) / ps <= i < ceil_div(
+                va_end - node_va,
+                ps,
+            ) {
+                let cva = node_va + i * ps;
+                pt_nodes_in_range(
+                    t.child(i),
+                    cva,
+                    if va_start < cva {
+                        cva
+                    } else {
+                        va_start
+                    },
+                    if va_end < cva + ps {
+                        va_end
+                    } else {
+                        cva + ps
+                    },
+                    (depth - 1) as nat,
+                )
+            } else {
+                !t.child(i).value().is_node()
+            }
+    }
+}
+
+/// `t` is not a node, or a node none of whose children is a node: e.g. a
+/// frame, or a freshly allocated or split node.
+pub open spec fn pt_flat<C: PageTableConfig>(t: OwnerSubtree<C>) -> bool {
+    t.value().is_node() ==> forall|i: int|
+        0 <= i < NR_ENTRIES && #[trigger] t.has_child(i) ==> !t.child(i).value().is_node()
+}
+
+/// A flat subtree ([`pt_flat`]) has nodes only in any range.
+pub proof fn lemma_pt_nodes_in_range_flat<C: PageTableConfig>(
+    t: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+    depth: nat,
+)
+    requires
+        pt_flat(t),
+    ensures
+        pt_nodes_in_range(t, node_va, va_start, va_end, depth),
+{
+    reveal_with_fuel(pt_nodes_in_range, 2);
+}
+
+/// `new` is `old` pruned to `[va_start, va_end)`: the same root, with only
+/// the nodes in the range ([`pt_nodes_in_range`]), and everything of the
+/// range that `old` has.
+pub open spec fn pt_pruned<C: PageTableConfig>(
+    old: OwnerSubtree<C>,
+    new: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+    depth: nat,
+) -> bool {
+    &&& new.value() == old.value()
+    &&& new.level() == old.level()
+    &&& new.inv()
+    &&& pt_nodes_in_range(new, node_va, va_start, va_end, depth)
+    &&& pt_complete_in_range(old, node_va, va_start, va_end, depth) ==> pt_complete_in_range(
+        new,
+        node_va,
+        va_start,
+        va_end,
+        depth,
+    )
+}
+
+/// Prunes `t` to what a cursor over `[va_start, va_end)` owns: drops every
+/// node outside the range, recursively below the slots in the range.
+pub proof fn tracked_prune_to_range<C: PageTableConfig>(
+    tracked t: OwnerSubtree<C>,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+    depth: nat,
+) -> (tracked r: OwnerSubtree<C>)
+    requires
+        t.inv(),
+    ensures
+        pt_pruned(t, r, node_va, va_start, va_end, depth),
+    decreases depth, NR_ENTRIES + 1,
+{
+    if depth == 0 || !t.value().is_node() {
+        return t;
+    }
+    let ghost t0 = t;
+    let ps = page_size::<C>(t.value().node().level()) as int;
+    assert(<EntryOwner<C> as TreeNodeValue<INC_LEVELS>>::la_inv(t.value(), t.level()));
+    crate::specs::mm::page_table::cursor::page_size_lemmas::lemma_page_size_ge_base::<C>(
+        t.value().node().level(),
+    );
+    let level = t.level();
+    let tracked (value, children) = t.tracked_into_parts();
+    let tracked mut children = children;
+    assert forall|j: int| 0 <= j < NR_ENTRIES && #[trigger] children[j] is Some implies children[j]->0.inv()
+        && children[j]->0.level() == level + 1 by {
+        assert(t0.has_child(j));
+    }
+    tracked_prune_children(&mut children, 0, node_va, va_start, va_end, ps, depth, level);
+    let tracked r = OwnerSubtree::tracked_new(value, level, children);
+    OwnerSubtree::<C>::lemma_new_properties(value, level, children);
+    assert(r.children() == children);
+    assert(r.inv()) by {
+        assert(t0.inv_node());
+        assert(r.inv_children());
+        assert forall|j: int| 0 <= j < NR_ENTRIES implies match #[trigger] r.children()[j] {
+            Some(child) => child.inv(),
+            None => true,
+        } by {}
+    }
+    assert(pt_nodes_in_range(r, node_va, va_start, va_end, depth)) by {
+        assert forall|i: int|
+            #![trigger r.has_child(i)]
+            0 <= i < NR_ENTRIES && r.has_child(i) implies if (va_start - node_va) / ps <= i
+                < ceil_div(va_end - node_va, ps) {
+                let cva = node_va + i * ps;
+                pt_nodes_in_range(
+                    r.child(i),
+                    cva,
+                    if va_start < cva {
+                        cva
+                    } else {
+                        va_start
+                    },
+                    if va_end < cva + ps {
+                        va_end
+                    } else {
+                        cva + ps
+                    },
+                    (depth - 1) as nat,
+                )
+            } else {
+                !r.child(i).value().is_node()
+            } by {}
+    }
+    assert(pt_complete_in_range(t0, node_va, va_start, va_end, depth) ==> pt_complete_in_range(
+        r,
+        node_va,
+        va_start,
+        va_end,
+        depth,
+    )) by {
+        if pt_complete_in_range(t0, node_va, va_start, va_end, depth) {
+            assert forall|i: int|
+                #![trigger r.children()[i]]
+                0 <= i < NR_ENTRIES && (va_start - node_va) / ps <= i < ceil_div(
+                    va_end - node_va,
+                    ps,
+                ) implies {
+                let cva = node_va + i * ps;
+                &&& r.has_child(i)
+                &&& pt_complete_in_range(
+                    r.child(i),
+                    cva,
+                    if va_start < cva {
+                        cva
+                    } else {
+                        va_start
+                    },
+                    if va_end < cva + ps {
+                        va_end
+                    } else {
+                        cva + ps
+                    },
+                    (depth - 1) as nat,
+                )
+            } by {
+                assert(t0.has_child(i));
+            }
+            assert(r.value() == t0.value());
+        }
+    }
+    assert(r.value() == t0.value() && r.level() == t0.level());
+    r
+}
+
+/// [`tracked_prune_to_range`] on the children of a node, from slot `i` on.
+proof fn tracked_prune_children<C: PageTableConfig>(
+    tracked children: &mut Seq<Option<OwnerSubtree<C>>>,
+    i: int,
+    node_va: int,
+    va_start: int,
+    va_end: int,
+    ps: int,
+    depth: nat,
+    level: nat,
+)
+    requires
+        0 <= i <= NR_ENTRIES,
+        old(children).len() == NR_ENTRIES,
+        depth > 0,
+        forall|j: int|
+            0 <= j < NR_ENTRIES && #[trigger] old(children)[j] is Some ==> old(children)[j]->0.inv()
+                && old(children)[j]->0.level() == level + 1,
+    ensures
+        final(children).len() == NR_ENTRIES,
+        forall|j: int| 0 <= j < i ==> #[trigger] final(children)[j] == old(children)[j],
+        forall|j: int|
+            #![trigger final(children)[j]]
+            i <= j < NR_ENTRIES ==> {
+                let cva = node_va + j * ps;
+                if (va_start - node_va) / ps <= j < ceil_div(va_end - node_va, ps) {
+                    &&& old(children)[j] is Some <==> final(children)[j] is Some
+                    &&& old(children)[j] is Some ==> pt_pruned(
+                        old(children)[j]->0,
+                        final(children)[j]->0,
+                        cva,
+                        if va_start < cva {
+                            cva
+                        } else {
+                            va_start
+                        },
+                        if va_end < cva + ps {
+                            va_end
+                        } else {
+                            cva + ps
+                        },
+                        (depth - 1) as nat,
+                    )
+                } else if old(children)[j] is Some && old(children)[j]->0.value().is_node() {
+                    final(children)[j] is None
+                } else {
+                    final(children)[j] == old(children)[j]
+                }
+            },
+    decreases depth, NR_ENTRIES - i,
+{
+    if i < NR_ENTRIES {
+        let ghost c0 = *children;
+        let cva = node_va + i * ps;
+        let tracked c = children.tracked_remove(i);
+        let tracked c2 = match c {
+            Some(ch) => {
+                if (va_start - node_va) / ps <= i < ceil_div(va_end - node_va, ps) {
+                    Some(
+                        tracked_prune_to_range(
+                            ch,
+                            cva,
+                            if va_start < cva {
+                                cva
+                            } else {
+                                va_start
+                            },
+                            if va_end < cva + ps {
+                                va_end
+                            } else {
+                                cva + ps
+                            },
+                            (depth - 1) as nat,
+                        ),
+                    )
+                } else if ch.value().is_node() {
+                    None
+                } else {
+                    Some(ch)
+                }
+            },
+            None => None,
+        };
+        children.tracked_insert(i, c2);
+        assert(*children == c0.update(i, c2));
+        tracked_prune_children(children, i + 1, node_va, va_start, va_end, ps, depth, level);
     }
 }
 

@@ -747,6 +747,351 @@ impl<'rcu, C: PageTableConfig> CursorContinuation<'rcu, C> {
         }
     }
 
+    /// Of the nodes below this one, the continuation holds only those in
+    /// `barrier` ([`pt_nodes_in_range`]): a slot outside it holds at most a
+    /// non-node entry.
+    ///
+    /// [`pt_nodes_in_range`]: crate::mm::page_table::locking::pt_nodes_in_range
+    pub open spec fn nodes_in(self, barrier: Range<Vaddr>) -> bool {
+        let ps = page_size::<C>(self.level()) as int;
+        let s = self.clip_start(barrier);
+        let e = self.clip_end(barrier);
+        forall|j: int|
+            #![trigger self.children[j]]
+            0 <= j < NR_ENTRIES && self.children[j] is Some ==> if self.slot_in_range(barrier, j) {
+                let cva = self.node_va() + j * ps;
+                crate::mm::page_table::locking::pt_nodes_in_range(
+                    self.children[j]->0,
+                    cva,
+                    if s < cva {
+                        cva
+                    } else {
+                        s
+                    },
+                    if e < cva + ps {
+                        e
+                    } else {
+                        cva + ps
+                    },
+                    (INC_LEVELS - self.tree_level - 1) as nat,
+                )
+            } else {
+                !self.children[j]->0.value().is_node()
+            }
+    }
+
+    /// Descending into the node at `idx` keeps only the nodes in `barrier`,
+    /// in the child continuation and in the parent.
+    pub proof fn lemma_make_cont_nodes_in(
+        self,
+        barrier: Range<Vaddr>,
+        idx: usize,
+        guard: PageTableGuard<'rcu, C>,
+    )
+        requires
+            self.inv(),
+            self.nodes_in(barrier),
+            self.slot_in_range(barrier, self.idx as int),
+            self.children[self.idx as int] is Some,
+            self.children[self.idx as int]->0.value().is_node(),
+            self.children[self.idx as int]->0.value().node().level() + 1 == self.level(),
+        ensures
+            self.make_cont(idx, guard).0.nodes_in(barrier),
+            self.make_cont(idx, guard).1.nodes_in(barrier),
+    {
+        use vstd::arithmetic::mul::*;
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        let (child, rest) = self.make_cont(idx, guard);
+        let i0 = self.idx as int;
+        let t = self.children[i0]->0;
+        let path = self.path();
+        let ps = page_size::<C>(self.level()) as int;
+        let span = page_size::<C>((self.level() + 1) as PagingLevel) as int;
+        let node_va = self.node_va();
+        let s = self.clip_start(barrier);
+        let e = self.clip_end(barrier);
+        let depth = (INC_LEVELS - self.tree_level - 1) as nat;
+        self.lemma_inv_children_rel_unroll(i0);
+        path.lemma_push_tail_preserves_inv(i0);
+        PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, i0);
+        lemma_vaddr_of_eq_int::<C>(path);
+        lemma_vaddr_of_eq_int::<C>(path.push_tail(i0));
+        let cva = node_va + i0 * ps;
+        assert(child.path() == path.push_tail(i0));
+        assert(child.node_va() == cva);
+        crate::specs::mm::page_table::cursor::page_size_lemmas::lemma_page_size_next::<C>(
+            self.level(),
+        );
+        crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
+        assert(span == NR_ENTRIES * ps);
+        assert(i0 * ps + ps <= NR_ENTRIES * ps) by {
+            lemma_mul_is_distributive_add_other_way(ps, i0, 1);
+            lemma_mul_inequality(i0 + 1, NR_ENTRIES as int, ps);
+        }
+        assert(0 <= i0 * ps) by {
+            lemma_mul_nonnegative(i0, ps);
+        }
+        assert(child.level() + 1 == self.level());
+        let s1 = if s < cva {
+            cva
+        } else {
+            s
+        };
+        let e1 = if e < cva + ps {
+            e
+        } else {
+            cva + ps
+        };
+        assert(child.clip_start(barrier) == s1);
+        assert(child.clip_end(barrier) == e1);
+        assert(crate::mm::page_table::locking::pt_nodes_in_range(t, cva, s1, e1, depth));
+        assert(depth > 0);
+        let cps = page_size::<C>(child.level()) as int;
+        assert forall|j: int|
+            #![trigger child.children[j]]
+            0 <= j < NR_ENTRIES && child.children[j] is Some implies if child.slot_in_range(
+                barrier,
+                j,
+            ) {
+                let ccva = child.node_va() + j * cps;
+                crate::mm::page_table::locking::pt_nodes_in_range(
+                    child.children[j]->0,
+                    ccva,
+                    if child.clip_start(barrier) < ccva {
+                        ccva
+                    } else {
+                        child.clip_start(barrier)
+                    },
+                    if child.clip_end(barrier) < ccva + cps {
+                        child.clip_end(barrier)
+                    } else {
+                        ccva + cps
+                    },
+                    (INC_LEVELS - child.tree_level - 1) as nat,
+                )
+            } else {
+                !child.children[j]->0.value().is_node()
+            } by {
+            assert(t.has_child(j));
+        }
+        assert forall|j: int|
+            #![trigger rest.children[j]]
+            0 <= j < NR_ENTRIES && rest.children[j] is Some implies if rest.slot_in_range(
+                barrier,
+                j,
+            ) {
+                let jcva = rest.node_va() + j * ps;
+                crate::mm::page_table::locking::pt_nodes_in_range(
+                    rest.children[j]->0,
+                    jcva,
+                    if rest.clip_start(barrier) < jcva {
+                        jcva
+                    } else {
+                        rest.clip_start(barrier)
+                    },
+                    if rest.clip_end(barrier) < jcva + ps {
+                        rest.clip_end(barrier)
+                    } else {
+                        jcva + ps
+                    },
+                    (INC_LEVELS - rest.tree_level - 1) as nat,
+                )
+            } else {
+                !rest.children[j]->0.value().is_node()
+            } by {
+            assert(rest.children[j] == self.children[j]);
+        }
+    }
+
+    /// The converse of [`Self::lemma_make_cont_nodes_in`]: putting a child
+    /// continuation back into the hole at `idx`, in `barrier`.
+    pub proof fn lemma_restore_nodes_in(self, child: Self, barrier: Range<Vaddr>)
+        requires
+            self.inv(),
+            child.inv(),
+            self.nodes_in(barrier),
+            child.nodes_in(barrier),
+            self.slot_in_range(barrier, self.idx as int),
+            child.path() == self.path().push_tail(self.idx as int),
+            child.level() + 1 == self.level(),
+            child.tree_level == self.tree_level + 1,
+        ensures
+            self.restore(child).0.nodes_in(barrier),
+    {
+        use vstd::arithmetic::mul::*;
+        broadcast use group_ghost_tree_lemmas;
+        C::lemma_paging_consts_properties();
+        C::lemma_page_table_config_constant_properties();
+        let res = self.restore(child).0;
+        let i0 = self.idx as int;
+        let t = OwnerSubtree::new(child.entry_own, child.tree_level, child.children);
+        let path = self.path();
+        let ps = page_size::<C>(self.level()) as int;
+        let span = page_size::<C>((self.level() + 1) as PagingLevel) as int;
+        let node_va = self.node_va();
+        let s = self.clip_start(barrier);
+        let e = self.clip_end(barrier);
+        let depth = (INC_LEVELS - self.tree_level - 1) as nat;
+        path.lemma_push_tail_preserves_inv(i0);
+        PageTableOwner::<C>::lemma_vaddr_push_tail_eq(path, i0);
+        lemma_vaddr_of_eq_int::<C>(path);
+        lemma_vaddr_of_eq_int::<C>(path.push_tail(i0));
+        let cva = node_va + i0 * ps;
+        assert(child.node_va() == cva);
+        crate::specs::mm::page_table::cursor::page_size_lemmas::lemma_page_size_next::<C>(
+            self.level(),
+        );
+        crate::arch::mm::lemma_nr_subpage_per_huge_eq_nr_entries();
+        assert(span == NR_ENTRIES * ps);
+        assert(i0 * ps + ps <= NR_ENTRIES * ps) by {
+            lemma_mul_is_distributive_add_other_way(ps, i0, 1);
+            lemma_mul_inequality(i0 + 1, NR_ENTRIES as int, ps);
+        }
+        assert(0 <= i0 * ps) by {
+            lemma_mul_nonnegative(i0, ps);
+        }
+        let s1 = if s < cva {
+            cva
+        } else {
+            s
+        };
+        let e1 = if e < cva + ps {
+            e
+        } else {
+            cva + ps
+        };
+        assert(child.clip_start(barrier) == s1);
+        assert(child.clip_end(barrier) == e1);
+        assert(t.value() == child.entry_own);
+        assert(t.children() == child.children);
+        let cps = page_size::<C>(child.level()) as int;
+        assert(depth > 0);
+        assert(crate::mm::page_table::locking::pt_nodes_in_range(t, cva, s1, e1, depth)) by {
+            assert forall|j: int|
+                #![trigger t.has_child(j)]
+                0 <= j < NR_ENTRIES && t.has_child(j) implies if (s1 - cva) / cps <= j
+                    < crate::mm::page_table::locking::ceil_div(e1 - cva, cps) {
+                    let ccva = cva + j * cps;
+                    crate::mm::page_table::locking::pt_nodes_in_range(
+                        t.child(j),
+                        ccva,
+                        if s1 < ccva {
+                            ccva
+                        } else {
+                            s1
+                        },
+                        if e1 < ccva + cps {
+                            e1
+                        } else {
+                            ccva + cps
+                        },
+                        (depth - 1) as nat,
+                    )
+                } else {
+                    !t.child(j).value().is_node()
+                } by {
+                assert(child.children[j] is Some);
+            }
+        }
+        assert forall|j: int|
+            #![trigger res.children[j]]
+            0 <= j < NR_ENTRIES && res.children[j] is Some implies if res.slot_in_range(barrier, j) {
+                let jcva = res.node_va() + j * ps;
+                crate::mm::page_table::locking::pt_nodes_in_range(
+                    res.children[j]->0,
+                    jcva,
+                    if res.clip_start(barrier) < jcva {
+                        jcva
+                    } else {
+                        res.clip_start(barrier)
+                    },
+                    if res.clip_end(barrier) < jcva + ps {
+                        res.clip_end(barrier)
+                    } else {
+                        jcva + ps
+                    },
+                    (INC_LEVELS - res.tree_level - 1) as nat,
+                )
+            } else {
+                !res.children[j]->0.value().is_node()
+            } by {
+            if j != i0 {
+                assert(res.children[j] == self.children[j]);
+            }
+        }
+    }
+
+    /// Replacing the child at `idx`, a slot in `barrier`, with a flat
+    /// subtree keeps only the nodes in `barrier`.
+    pub proof fn lemma_nodes_in_replace_child(self, old: Self, barrier: Range<Vaddr>)
+        requires
+            old.nodes_in(barrier),
+            self.path() == old.path(),
+            self.level() == old.level(),
+            self.tree_level == old.tree_level,
+            self.idx == old.idx,
+            self.slot_in_range(barrier, self.idx as int),
+            forall|j: int|
+                0 <= j < NR_ENTRIES && j != self.idx ==> #[trigger] self.children[j]
+                    == old.children[j],
+            self.children[self.idx as int] is Some ==> crate::mm::page_table::locking::pt_flat(
+                self.children[self.idx as int]->0,
+            ),
+        ensures
+            self.nodes_in(barrier),
+    {
+        let ps = page_size::<C>(self.level()) as int;
+        let s = self.clip_start(barrier);
+        let e = self.clip_end(barrier);
+        assert forall|j: int|
+            #![trigger self.children[j]]
+            0 <= j < NR_ENTRIES && self.children[j] is Some implies if self.slot_in_range(
+                barrier,
+                j,
+            ) {
+                let cva = self.node_va() + j * ps;
+                crate::mm::page_table::locking::pt_nodes_in_range(
+                    self.children[j]->0,
+                    cva,
+                    if s < cva {
+                        cva
+                    } else {
+                        s
+                    },
+                    if e < cva + ps {
+                        e
+                    } else {
+                        cva + ps
+                    },
+                    (INC_LEVELS - self.tree_level - 1) as nat,
+                )
+            } else {
+                !self.children[j]->0.value().is_node()
+            } by {
+            let cva = self.node_va() + j * ps;
+            if j == self.idx {
+                crate::mm::page_table::locking::lemma_pt_nodes_in_range_flat(
+                    self.children[j]->0,
+                    cva,
+                    if s < cva {
+                        cva
+                    } else {
+                        s
+                    },
+                    if e < cva + ps {
+                        e
+                    } else {
+                        cva + ps
+                    },
+                    (INC_LEVELS - self.tree_level - 1) as nat,
+                );
+            } else {
+                assert(self.children[j] == old.children[j]);
+            }
+        }
+    }
+
     pub open spec fn all_but_index_some(self) -> bool {
         &&& forall|i: int| 0 <= i < self.idx ==> self.children[i] is Some
         &&& forall|i: int| self.idx < i < NR_ENTRIES ==> self.children[i] is Some
@@ -1067,11 +1412,19 @@ impl<'rcu, C: PageTableConfig> Inv for CursorOwner<'rcu, C> {
         // node, and all of its range below them: the slots there are present
         // and their subtrees complete on the range. Slots outside the range
         // may be absent. It holds nothing above the guard node.
+        // Of the nodes below them, it holds only those that cover part of
+        // its range: another cursor may lock the others.
         &&& self.continuations[self.level - 1].complete_in(self.barrier_va, false)
+        &&& self.continuations[self.level - 1].nodes_in(self.barrier_va)
         &&& forall|i: int|
             self.level <= i < self.guard_level ==> {
                 &&& (#[trigger] self.continuations[i]).children[self.continuations[i].idx as int] is None
+                &&& self.continuations[i].slot_in_range(
+                    self.barrier_va,
+                    self.continuations[i].idx as int,
+                )
                 &&& self.continuations[i].complete_in(self.barrier_va, true)
+                &&& self.continuations[i].nodes_in(self.barrier_va)
             }
         &&& forall|i: int| #[trigger]
             self.continuations.contains_key(i) ==> self.level - 1 <= i < self.guard_level

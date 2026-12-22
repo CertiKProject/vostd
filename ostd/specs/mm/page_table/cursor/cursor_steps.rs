@@ -361,6 +361,11 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             pte_index_spec::<C>(self.cur_va(), (self.level - 1) as PagingLevel),
             guard,
         );
+        old_cont.lemma_make_cont_nodes_in(
+            self.barrier_va,
+            pte_index_spec::<C>(self.cur_va(), (self.level - 1) as PagingLevel),
+            guard,
+        );
 
     }
 
@@ -392,6 +397,9 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             self.push_level_owner(guard).nodes_locked(guards),
             self.push_level_owner(guard).metaregion_sound(regions),
     {
+        hide(CursorContinuation::nodes_in);
+        hide(CursorContinuation::complete_in);
+        hide(CursorContinuation::slot_in_range);
         hide(CursorContinuation::view_mappings);
         hide(CursorOwner::view_mappings);
         self.lemma_cur_present();
@@ -536,6 +544,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
             assert(child.level() + 1 == cont.level());
             assert(child.tree_level == cont.tree_level + 1);
             cont.lemma_restore_complete_in(child, self.barrier_va);
+            cont.lemma_restore_nodes_in(child, self.barrier_va);
         }
     }
 
@@ -733,6 +742,7 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
     /// After popping a level, the total view_mappings is preserved.
     /// The restored parent at index self.level absorbs the child's mappings,
     /// and both are within the view_mappings range [self.level, guard_level).
+    #[verifier::spinoff_prover]
     pub proof fn lemma_pop_level_owner_preserves_mappings(self)
         requires
             self.inv(),
@@ -741,6 +751,9 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         ensures
             self.pop_level_owner().0@.mappings == self@.mappings,
     {
+        hide(CursorContinuation::nodes_in);
+        hide(CursorContinuation::complete_in);
+        hide(CursorContinuation::slot_in_range);
         C::lemma_paging_consts_properties();
         C::lemma_page_table_config_constant_properties();
         broadcast use {CursorContinuation::group_lemmas, CursorOwner::group_lemmas};
@@ -914,6 +927,9 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         ensures
             self.push_level_owner(guard).children_not_locked(guards),
     {
+        hide(CursorContinuation::nodes_in);
+        hide(CursorContinuation::complete_in);
+        hide(CursorContinuation::slot_in_range);
         hide(CursorContinuation::view_mappings);
         hide(CursorOwner::view_mappings);
         self.lemma_cur_present();

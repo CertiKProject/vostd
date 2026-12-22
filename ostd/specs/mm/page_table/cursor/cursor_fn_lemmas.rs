@@ -221,6 +221,12 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                     - 1].idx as int]->0,
             ).pt_complete_at((INC_LEVELS - self.continuations[self.level - 1].tree_level
                 - 1) as nat),
+            // The new child brings no nodes below it: the cursor holds no
+            // nodes outside its range.
+            crate::mm::page_table::locking::pt_flat(
+                other.continuations[self.level - 1].children[self.continuations[self.level
+                    - 1].idx as int]->0,
+            ),
             other.continuations[self.level - 1].idx == self.continuations[self.level - 1].idx,
             other.continuations[self.level - 1].entry_own.parent_level
                 == self.continuations[self.level - 1].entry_own.parent_level,
@@ -328,6 +334,10 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
                     - 1].idx as int]->0,
             ).pt_complete_at((INC_LEVELS - owner0.continuations[owner0.level - 1].tree_level
                 - 1) as nat),
+            crate::mm::page_table::locking::pt_flat(
+                self.continuations[self.level - 1].children[owner0.continuations[owner0.level
+                    - 1].idx as int]->0,
+            ),
             self.continuations[self.level - 1].tree_level == owner0.continuations[owner0.level
                 - 1].tree_level,
             self.continuations[self.level - 1].idx == owner0.continuations[owner0.level - 1].idx,
@@ -357,6 +367,11 @@ impl<'rcu, C: PageTableConfig> CursorOwner<'rcu, C> {
         assert(self.continuations.contains_key(L - 1));
         owner0.lemma_in_barrier_va_level_le_guard_level();
         self.continuations[L - 1].lemma_complete_in_replace_child(
+            owner0.continuations[L - 1],
+            self.barrier_va,
+        );
+        owner0.lemma_cur_slot_present();
+        self.continuations[L - 1].lemma_nodes_in_replace_child(
             owner0.continuations[L - 1],
             self.barrier_va,
         );
